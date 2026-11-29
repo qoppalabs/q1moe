@@ -1,0 +1,100 @@
+"""Orthogonal blockwise Fast Walsh-Hadamard Transform (FWHT) and deterministic signs."""
+
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+import torch
+
+
+def resolve_hadamard_block_size(dim: int, max_block: int = 128) -> int:
+    """Return largest power-of-2 block size <= max_block that evenly divides dim."""
+    if dim <= 0:
+        raise ValueError(f"dim must be positive, got {dim}")
+    block = 1
+    while block * 2 <= max_block and dim % (block * 2) == 0:
+        block *= 2
+    return block
+
+
+def _fnv1a_64(text: str) -> int:
+    h = 0xCBF29CE484222325
+    for byte in text.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _splitmix64_next(state: int) -> tuple[int, int]:
+    state = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = state
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    z = z ^ (z >> 31)
+    return state, z
+
+
+def deterministic_sign_vector(
+    dim: int,
+    seed: int,
+    layer_tag: str,
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Generate deterministic Rademacher signs in {-1, +1}^dim matching C++ PRNG."""
+    state = _fnv1a_64(f"{seed}:{layer_tag}")
+    signs = []
+    for _ in range(dim):
+        state, z = _splitmix64_next(state)
+        signs.append(1.0 if (z & 1) == 0 else -1.0)
+    return torch.tensor(signs, device=device, dtype=dtype)
+
+
+def fast_walsh_hadamard_block(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+    """Apply normalized orthogonal Walsh-Hadamard transform along last dimension in blocks."""
+    if block_size <= 1:
+        return x
+    if (block_size & (block_size - 1)) != 0:
+        raise ValueError(f"block_size must be power of 2, got {block_size}")
+    last_dim = x.shape[-1]
+    if last_dim % block_size != 0:
+        raise ValueError(f"last dim {last_dim} is not divisible by block_size {block_size}")
+
+    orig_shape = x.shape
+    y = x.reshape(-1, block_size)
+    num_rows = y.shape[0]
+    step = 1
+    while step < block_size:
+        pairs = block_size // (2 * step)
+        y = y.reshape(num_rows, pairs, 2, step)
+        a = y[:, :, 0, :]
+        b = y[:, :, 1, :]
+        y = torch.stack((a + b, a - b), dim=2).reshape(num_rows, block_size)
+        step *= 2
+
+    y = y * (1.0 / math.sqrt(block_size))
+    return y.reshape(orig_shape)
+
+
+def apply_orthogonal_rotation(
+    x: torch.Tensor,
+    signs: Optional[torch.Tensor] = None,
+    block_size: int = 128,
+) -> torch.Tensor:
+    """Apply R(x) = H_block(s * x) orthogonally along the last dimension."""
+    if signs is not None:
+        x = x * signs.to(device=x.device, dtype=x.dtype)
+    return fast_walsh_hadamard_block(x, block_size=block_size)
+
+
+def apply_inverse_orthogonal_rotation(
+    y: torch.Tensor,
+    signs: Optional[torch.Tensor] = None,
+    block_size: int = 128,
+) -> torch.Tensor:
+    """Apply R^{-1}(y) = s * H_block(y) along the last dimension."""
+    x = fast_walsh_hadamard_block(y, block_size=block_size)
+    if signs is not None:
+        x = x * signs.to(device=x.device, dtype=x.dtype)
+    return x

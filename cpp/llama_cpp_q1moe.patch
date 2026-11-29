@@ -1,0 +1,33 @@
+# Q1MoE llama.cpp Integration Reference Patch (GGML_TYPE_TQ1_G128 + Zero-Compute MoE)
+# Apply automatically via: python scripts/integrate_llama_cpp.py --llama-cpp-dir /path/to/llama.cpp
+
+1. ggml/include/ggml.h:
+   Add enum value in `enum ggml_type`:
+     GGML_TYPE_TQ1_G128 = 41,
+
+2. ggml/src/ggml-common.h:
+   Add packed ternary g128 block (28 bytes / 128 weights = 1.75 bpw):
+     #define QK_TQ1_G128 128
+     typedef struct {
+         ggml_half d;
+         uint8_t qs[26];
+     } block_tq1_g128;
+     static_assert(sizeof(block_tq1_g128) == 28, "wrong block_tq1_g128 size");
+
+3. ggml/src/ggml-cpu/ops.cpp (ggml_compute_forward_mul_mat_id):
+   Guard Zero-Computation Expert slots (id < 0 || id >= n_expert) so skipped tokens
+   do not index out of bounds in expert weight tensors:
+     if (id < 0 || id >= n_expert) {
+         // Q1MoE Zero/Copy/Constant slot: handled outside FFN matmul
+         continue;
+     }
+
+4. src/llama-model.cpp / src/llama-graph.cpp:
+   - Parse GGUF metadata keys:
+     * q1moe.hadamard_block_size
+     * q1moe.zero_expert_count
+     * q1moe.zero_expert_types
+     * q1moe.tc_moe_enabled
+     * q1moe.gating_residuals
+   - Call q1moe_moe_forward_f32 / ggml_hadamard_g128 on MoE FFN inputs and
+     apply Zero/Copy/Constant + TC-MoE {-1, 0, +1} algebraic merging.
