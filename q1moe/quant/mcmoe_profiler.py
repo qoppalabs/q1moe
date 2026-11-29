@@ -7,7 +7,6 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-from scipy.optimize import Bounds, LinearConstraint, milp
 
 from q1moe.quant.hadamard import apply_orthogonal_rotation, resolve_hadamard_block_size
 from q1moe.quant.ternary_g128 import quantize_ternary_g128, unpack_trits_tq1_g128
@@ -190,6 +189,8 @@ def solve_pmq_bit_allocation(
     target_avg_bits: float = 1.85,
 ) -> Dict[Tuple[int, int], str]:
     """Solve MC-MoE PMQ mixed-precision allocation via MILP over {ternary_g128, int4_g128, fp16}."""
+    from scipy.optimize import Bounds, LinearConstraint, milp
+
     if not profiles:
         return {}
     if target_avg_bits <= 1.75:

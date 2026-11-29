@@ -124,3 +124,40 @@ def test_streaming_safetensors_converter_end_to_end(tmp_path):
     out = streamed_model(input_ids=ids, use_cache=False)
     assert out.logits.shape == (1, 12, 256)
     assert torch.isfinite(out.logits).all()
+
+
+def test_shard_source_eviction_order(tmp_path):
+    import json
+    from safetensors.torch import save_file
+    from q1moe.models.converter import _ShardSource
+
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    save_file({"model.embed_tokens.weight": torch.randn(4, 4)}, shard_dir / "s0.safetensors")
+    save_file({"model.layers.0.weight": torch.randn(4, 4)}, shard_dir / "s1.safetensors")
+    save_file({"model.layers.1.weight": torch.randn(4, 4)}, shard_dir / "s2.safetensors")
+    (shard_dir / "model.safetensors.index.json").write_text(
+        json.dumps({
+            "weight_map": {
+                "model.embed_tokens.weight": "s0.safetensors",
+                "model.layers.0.weight": "s1.safetensors",
+                "model.layers.1.weight": "s2.safetensors",
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    src = _ShardSource(str(shard_dir), evict_shards=True, verbose=False)
+    assert src.shard_last_stage == {"s0.safetensors": 0, "s1.safetensors": 1, "s2.safetensors": 2}
+
+    src.release_stage(0, force_evict=True)
+    assert not (shard_dir / "s0.safetensors").exists()
+    assert (shard_dir / "s1.safetensors").exists()
+
+    src.release_stage(1, force_evict=True)
+    assert not (shard_dir / "s1.safetensors").exists()
+    assert (shard_dir / "s2.safetensors").exists()
+
+    src.release_stage(2, force_evict=True)
+    assert not (shard_dir / "s2.safetensors").exists()
+    assert src.evicted_shards == ["s0.safetensors", "s1.safetensors", "s2.safetensors"]

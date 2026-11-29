@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -60,14 +60,21 @@ def quantize_ternary_g128(
     h_groups: Optional[torch.Tensor] = None
     if act_sq_diag is not None:
         h_vec = act_sq_diag.detach().float().to(w_groups.device).clamp_min(1e-8)
-        if h_vec.numel() < padded_in:
-            h_vec = F.pad(h_vec, (0, padded_in - h_vec.numel()), value=1.0)
-        h_groups = (
-            h_vec[:padded_in]
-            .unsqueeze(0)
-            .expand(out_features, padded_in)
-            .reshape(num_groups, group_size)
-        )
+        if h_vec.ndim == 1:
+            if h_vec.numel() < padded_in:
+                h_vec = F.pad(h_vec, (0, padded_in - h_vec.numel()), value=1.0)
+            h_groups = (
+                h_vec[:padded_in]
+                .unsqueeze(0)
+                .expand(out_features, padded_in)
+                .reshape(num_groups, group_size)
+            )
+        elif h_vec.ndim == 2:
+            if h_vec.shape[1] < padded_in:
+                h_vec = F.pad(h_vec, (0, padded_in - h_vec.shape[1]), value=1.0)
+            h_groups = h_vec[:, :padded_in].reshape(num_groups, group_size)
+        else:
+            raise ValueError(f"Expected 1D or 2D act_sq_diag, got shape {tuple(h_vec.shape)}")
 
     mu = w_groups.abs().mean(dim=-1, keepdim=True).clamp_min(1e-8)
     gammas = torch.linspace(0.45, 0.95, max(grid_steps, 1), device=w_groups.device)
@@ -244,6 +251,100 @@ class TernaryG128Linear(nn.Module):
         if cfg.ste_mode:
             module.enable_ste_mode(w_rot)
         return module
+
+    @classmethod
+    def from_batched_3d(
+        cls,
+        weights_3d: torch.Tensor,
+        cfg: TernaryG128Config,
+        layer_tags: List[str],
+        act_sq_diags: Optional[List[Optional[torch.Tensor]]] = None,
+    ) -> List["TernaryG128Linear"]:
+        """Quantize [E, out_features, in_features] in a single batched pass into E modules."""
+        if weights_3d.ndim != 3:
+            raise ValueError(f"Expected 3D tensor [E, out, in], got {tuple(weights_3d.shape)}")
+        num_experts, out_features, in_features = weights_3d.shape
+        if len(layer_tags) != num_experts:
+            raise ValueError(f"Expected {num_experts} layer_tags, got {len(layer_tags)}")
+
+        from q1moe.quant.hadamard import fast_walsh_hadamard_block
+
+        device = weights_3d.device
+        block_size = (
+            resolve_hadamard_block_size(in_features, max_block=cfg.group_size)
+            if cfg.hadamard_rotation
+            else 1
+        )
+        pad = (cfg.group_size - (in_features % cfg.group_size)) % cfg.group_size
+        padded_in = in_features + pad
+        groups_per_exp = out_features * (padded_in // cfg.group_size)
+
+        signs_list: Optional[List[torch.Tensor]] = None
+        w_f = weights_3d.detach().float()
+        if cfg.hadamard_rotation and cfg.random_signs:
+            signs_list = [
+                deterministic_sign_vector(in_features, cfg.seed, tag, device=device, dtype=torch.float32)
+                for tag in layer_tags
+            ]
+            signs_mat = torch.stack(signs_list, dim=0)  # [E, in_features]
+            w_f = w_f * signs_mat.unsqueeze(1)
+
+        w_rot = fast_walsh_hadamard_block(w_f, block_size=block_size) if cfg.hadamard_rotation else w_f
+        w_rot_2d = w_rot.reshape(num_experts * out_features, in_features)
+
+        act_2d: Optional[torch.Tensor] = None
+        if act_sq_diags is not None and any(a is not None for a in act_sq_diags):
+            rows: List[torch.Tensor] = []
+            for a in act_sq_diags:
+                h_rot = _rotated_act_diag_approx(a, padded_in, block_size, device)
+                if h_rot is None:
+                    h_rot = torch.ones((padded_in,), device=device, dtype=torch.float32)
+                rows.append(h_rot.unsqueeze(0).expand(out_features, padded_in))
+            act_2d = torch.cat(rows, dim=0)
+
+        trits, scales_fp16 = quantize_ternary_g128(
+            w_rot_2d,
+            group_size=cfg.group_size,
+            act_sq_diag=act_2d,
+            grid_steps=cfg.grid_steps,
+            alt_iters=cfg.alt_iters,
+        )
+        if pad > 0:
+            trits = trits.view(num_experts * out_features, -1)
+            trits[:, in_features:] = 0
+            trits = trits.view(-1, cfg.group_size)
+
+        packed_all = pack_trits_tq1_g128(trits)
+        scales_all = scales_fp16.float()
+
+        modules: List[TernaryG128Linear] = []
+        for e_idx in range(num_experts):
+            # Allocate module skipping redundant sign generation if signs_list already built
+            mod = cls(
+                in_features=in_features,
+                out_features=out_features,
+                bias=False,
+                group_size=cfg.group_size,
+                hadamard_rotation=cfg.hadamard_rotation,
+                block_size=block_size,
+                layer_tag=layer_tags[e_idx],
+                seed=cfg.seed,
+                ste_mode=cfg.ste_mode,
+            ).to(device=device)
+            if cfg.hadamard_rotation and not cfg.random_signs:
+                mod.signs = None
+            elif signs_list is not None and mod.signs is not None:
+                mod.signs.copy_(signs_list[e_idx])
+
+            s_i = e_idx * groups_per_exp
+            e_i = s_i + groups_per_exp
+            mod.packed_trits.copy_(packed_all[s_i:e_i])
+            with torch.no_grad():
+                mod.scales.copy_(scales_all[s_i:e_i])
+            if cfg.ste_mode:
+                mod.enable_ste_mode(w_rot[e_idx])
+            modules.append(mod)
+        return modules
 
     def enable_ste_mode(self, initial_rotated_weight: Optional[torch.Tensor] = None) -> None:
         """Allocate trainable latent rotated weights for Mode-2 Full STE QAT."""

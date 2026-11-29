@@ -83,3 +83,24 @@ def test_pack_unpack_tq1_g128_bit_exact_and_175_bpw():
     y = tlin(x)
     assert y.shape == (2, 5, 256)
     assert torch.isfinite(y).all()
+
+
+def test_batched_3d_matches_per_expert_from_linear():
+    torch.manual_seed(9)
+    cfg = TernaryG128Config(group_size=128, hadamard_rotation=True)
+    w_3d = torch.randn(4, 64, 256)
+    tags = [f"L0.E{e}.gate" for e in range(4)]
+    acts = [torch.rand(256) + 0.1 if e % 2 == 0 else None for e in range(4)]
+
+    batched = TernaryG128Linear.from_batched_3d(w_3d, cfg, tags, act_sq_diags=acts)
+    assert len(batched) == 4
+
+    x = torch.randn(3, 256)
+    for e in range(4):
+        lin = nn.Linear(256, 64, bias=False)
+        with torch.no_grad():
+            lin.weight.copy_(w_3d[e])
+        single = TernaryG128Linear.from_linear(lin, cfg, layer_tag=tags[e], act_sq_diag=acts[e])
+        assert torch.equal(batched[e].packed_trits, single.packed_trits)
+        assert torch.allclose(batched[e].scales, single.scales, atol=1e-6)
+        assert torch.allclose(batched[e](x), single(x), atol=1e-5)

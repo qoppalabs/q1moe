@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Optional
 
+import numpy as np
 import torch
 
 
@@ -43,12 +44,15 @@ def deterministic_sign_vector(
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     """Generate deterministic Rademacher signs in {-1, +1}^dim matching C++ PRNG."""
-    state = _fnv1a_64(f"{seed}:{layer_tag}")
-    signs = []
-    for _ in range(dim):
-        state, z = _splitmix64_next(state)
-        signs.append(1.0 if (z & 1) == 0 else -1.0)
-    return torch.tensor(signs, device=device, dtype=dtype)
+    state0 = _fnv1a_64(f"{seed}:{layer_tag}")
+    with np.errstate(over="ignore"):
+        idx = np.arange(1, dim + 1, dtype=np.uint64)
+        z = np.uint64(state0) + idx * np.uint64(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        z = z ^ (z >> np.uint64(31))
+    signs_np = np.where((z & np.uint64(1)) == 0, 1.0, -1.0).astype(np.float32)
+    return torch.from_numpy(signs_np).to(device=device, dtype=dtype)
 
 
 def fast_walsh_hadamard_block(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
