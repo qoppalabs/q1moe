@@ -100,6 +100,7 @@ class RetroTrainer:
         steps: Optional[int] = None,
         per_layer_target_skip: Optional[Union[float, List[float]]] = None,
         active_scale_layers: Optional[Set[int]] = None,
+        verbose: bool = True,
     ) -> RetroTrainMetrics:
         """Run QAT + distillation retro-training over cached teacher log-probabilities."""
         rt_cfg = self.cfg.retro_train
@@ -196,6 +197,19 @@ class RetroTrainer:
             last_kd = float(kd_loss.item())
             last_aux = float(aux_loss.item())
             last_rwd = float(rwd_loss.item())
+            if verbose and total_steps >= 5:
+                step_num = _step + 1
+                if step_num == 1 or step_num == total_steps or (step_num % 5 == 0):
+                    step_skip = (
+                        float(tracker.summary().get("mean_zero_ratio", 0.0))
+                        if tracker is not None
+                        else 0.0
+                    )
+                    print(
+                        f"[q1moe]   retro-train step {step_num}/{total_steps} | "
+                        f"loss={loss_val:.4f} (ce={last_ce:.4f}, kd={last_kd:.4f}, skip={step_skip * 100:.1f}%)",
+                        flush=True,
+                    )
 
         if rt_cfg.mode == "full_ste":
             self._cleanup_ste()

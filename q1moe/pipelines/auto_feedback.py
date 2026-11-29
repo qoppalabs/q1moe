@@ -181,10 +181,29 @@ class AutoFeedbackPipeline:
             sla_passed=sla_ok,
         )
 
+    def _snapshot_mutable_state(self) -> Dict[str, torch.Tensor]:
+        """Snapshot only retro-trained parameters (routers, gating residuals, constant experts, scales)."""
+        from q1moe.models.tc_router import HeteroTernaryRouter
+        from q1moe.models.zero_experts import ConstantExpert
+        from q1moe.quant.ternary_g128 import TernaryG128Linear
+
+        snap: Dict[str, torch.Tensor] = {}
+        for mod_name, mod in self.model.named_modules():
+            prefix = f"{mod_name}." if mod_name else ""
+            if isinstance(mod, (HeteroTernaryRouter, ConstantExpert)):
+                for p_name, p in mod.named_parameters(recurse=False):
+                    snap[f"{prefix}{p_name}"] = p.detach().cpu().clone()
+            elif isinstance(mod, TernaryG128Linear):
+                snap[f"{prefix}scales"] = mod.scales.detach().cpu().clone()
+                if mod.bias is not None:
+                    snap[f"{prefix}bias"] = mod.bias.detach().cpu().clone()
+        return snap
+
     def run(
         self,
         cache: TeacherDistillationCache,
         steps_per_cycle: Optional[int] = None,
+        verbose: bool = True,
     ) -> AutoFeedbackReport:
         """Execute closed-loop feedback: evaluate -> diagnose -> adapt -> retro-train."""
         af_cfg = self.cfg.auto_feedback
@@ -205,7 +224,14 @@ class AutoFeedbackPipeline:
         )
         cycles.append(ev0)
         best_eval = ev0
-        best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+        best_state = self._snapshot_mutable_state()
+        if verbose:
+            print(
+                f"[q1moe] [Auto-Feedback Cycle {ev0.cycle}] action={ev0.action_taken} | "
+                f"PPL={ev0.val_ppl:.3f} ({ev0.ppl_delta_pct:+.2f}%) | KL={ev0.mean_kl_div:.4f} | "
+                f"skip={ev0.mean_zero_ratio * 100:.1f}% (k_eff={ev0.effective_active_experts:.2f})",
+                flush=True,
+            )
 
         for c_idx in range(1, af_cfg.max_cycles + 1):
             prev = cycles[-1]
@@ -243,6 +269,7 @@ class AutoFeedbackPipeline:
                 cache=cache,
                 steps=steps_per_cycle,
                 per_layer_target_skip=per_layer_targets,
+                verbose=verbose,
             )
             ev = self.evaluate(
                 cache,
@@ -251,6 +278,13 @@ class AutoFeedbackPipeline:
                 mean_target_skip=sum(per_layer_targets) / max(len(per_layer_targets), 1),
             )
             cycles.append(ev)
+            if verbose:
+                print(
+                    f"[q1moe] [Auto-Feedback Cycle {ev.cycle}] action={ev.action_taken} | "
+                    f"PPL={ev.val_ppl:.3f} ({ev.ppl_delta_pct:+.2f}%) | KL={ev.mean_kl_div:.4f} | "
+                    f"skip={ev.mean_zero_ratio * 100:.1f}% (k_eff={ev.effective_active_experts:.2f})",
+                    flush=True,
+                )
 
             # Update Pareto-best: prefer SLA-passing states with higher skip; else lowest KL/PPL
             if ev.sla_passed:
@@ -259,16 +293,16 @@ class AutoFeedbackPipeline:
                     and ev.val_ppl <= best_eval.val_ppl * 1.02
                 ) or (ev.mean_zero_ratio > best_eval.mean_zero_ratio + 0.03):
                     best_eval = ev
-                    best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                    best_state = self._snapshot_mutable_state()
             elif (not best_eval.sla_passed) and (ev.mean_kl_div < best_eval.mean_kl_div):
                 best_eval = ev
-                best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                best_state = self._snapshot_mutable_state()
 
             if ev.sla_passed and ev.mean_zero_ratio >= self.cfg.tc_moe.target_skip_ratio and not speed_headroom:
                 break
 
         if best_state is not None:
-            self.model.load_state_dict(best_state, strict=True)
+            self.model.load_state_dict(best_state, strict=False)
 
         return AutoFeedbackReport(
             baseline_ppl=cache.baseline_ppl,

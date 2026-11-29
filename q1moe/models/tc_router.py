@@ -204,7 +204,10 @@ class Q1MoESparseBlock(nn.Module):
 
         prev_logits = None
         if self._runtime_tracker is not None:
-            prev_logits = self._runtime_tracker.prev_router_logits
+            if hasattr(self._runtime_tracker, "get_prev_logits"):
+                prev_logits = self._runtime_tracker.get_prev_logits(self.layer_idx)
+            else:
+                prev_logits = self._runtime_tracker.prev_router_logits
 
         router_out = self.gate(
             x_flat,

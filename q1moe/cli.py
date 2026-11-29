@@ -165,8 +165,14 @@ def _cmd_export_gguf(args: argparse.Namespace) -> int:
 def _cmd_run_all(args: argparse.Namespace) -> int:
     from q1moe.config import Q1MoEConfig
     from q1moe.export.gguf_writer import export_q1moe_to_gguf
-    from q1moe.models.converter import save_converted_q1moe_checkpoint, stream_convert_hf_checkpoint
+    from q1moe.models.converter import (
+        _model_storage_stats,
+        load_converted_q1moe_checkpoint,
+        save_converted_q1moe_checkpoint,
+        stream_convert_hf_checkpoint,
+    )
     from q1moe.pipelines.auto_feedback import AutoFeedbackPipeline
+    from q1moe.pipelines.teacher_cache import TeacherDistillationCache
 
     cfg = Q1MoEConfig.load(args.config) if args.config else Q1MoEConfig()
     cfg.base_model_id = args.model
@@ -174,22 +180,33 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
     cfg.retro_train.steps_per_cycle = args.steps_per_cycle
     cfg.auto_feedback.max_cycles = args.cycles
 
-    calib_batches = _build_calibration_batches(args.model, seq_len=cfg.retro_train.seq_len)
     out_dir = Path(args.out)
     init_dir = out_dir / "init"
     tuned_dir = out_dir / "tuned"
+    cache_path = out_dir / "teacher_cache.pt"
 
-    print(f"[q1moe] Stage 1/3: Streaming conversion + teacher cache ({args.model})...", flush=True)
-    model, conv_report, cache = stream_convert_hf_checkpoint(
-        args.model,
-        init_dir,
-        cfg,
-        device=args.device,
-        calibration_batches=calib_batches,
-        return_teacher_cache=True,
-        evict_shards=not args.keep_shards,
-    )
-    cache.save(out_dir / "teacher_cache.pt")
+    if (not args.force_reconvert) and (init_dir / "q1moe_model.pt").exists() and cache_path.exists():
+        print(f"[q1moe] Stage 1/3: Resuming from existing checkpoint {init_dir} and {cache_path}...", flush=True)
+        model, loaded_cfg = load_converted_q1moe_checkpoint(init_dir, device="cpu")
+        cfg = loaded_cfg
+        cfg.retro_train.gradient_checkpointing = True
+        cfg.retro_train.steps_per_cycle = args.steps_per_cycle
+        cfg.auto_feedback.max_cycles = args.cycles
+        cache = TeacherDistillationCache.load(cache_path)
+        conv_report = {"resumed_from": str(init_dir), **_model_storage_stats(model)}
+    else:
+        calib_batches = _build_calibration_batches(args.model, seq_len=cfg.retro_train.seq_len)
+        print(f"[q1moe] Stage 1/3: Streaming conversion + teacher cache ({args.model})...", flush=True)
+        model, conv_report, cache = stream_convert_hf_checkpoint(
+            args.model,
+            init_dir,
+            cfg,
+            device=args.device,
+            calibration_batches=calib_batches,
+            return_teacher_cache=True,
+            evict_shards=not args.keep_shards,
+        )
+        cache.save(cache_path)
 
     print("[q1moe] Stage 2/3: Running Auto-Feedback + Retro-Training...", flush=True)
     model = model.to(args.device)
@@ -274,6 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--steps-per-cycle", type=int, default=25)
     p_all.add_argument("--mode", choices=["q1moe_native", "stock_compat"], default="q1moe_native")
     p_all.add_argument("--keep-shards", action="store_true")
+    p_all.add_argument("--force-reconvert", action="store_true")
     p_all.set_defaults(func=_cmd_run_all)
 
     p_bench = sub.add_parser("bench", help="Run C++ TQ1_G128 + MoE++ Zero-Compute benchmark")

@@ -32,23 +32,43 @@ class Q1MoERuntimeTracker:
     """Tracks inter-layer gating residuals and routing telemetry across a forward pass."""
 
     def __init__(self) -> None:
-        self.prev_router_logits: Optional[torch.Tensor] = None
-        self.router_outputs: List[RouterOutput] = []
+        self._layer_logits: Dict[int, torch.Tensor] = {}
+        self._router_outputs_by_layer: Dict[int, RouterOutput] = {}
+        self._latest_logits: Optional[torch.Tensor] = None
+
+    @property
+    def prev_router_logits(self) -> Optional[torch.Tensor]:
+        return self._latest_logits
+
+    @property
+    def router_outputs(self) -> List[RouterOutput]:
+        return [self._router_outputs_by_layer[idx] for idx in sorted(self._router_outputs_by_layer)]
 
     def reset(self) -> None:
-        self.prev_router_logits = None
-        self.router_outputs.clear()
+        self._layer_logits.clear()
+        self._router_outputs_by_layer.clear()
+        self._latest_logits = None
 
-    def record(self, _layer_idx: int, router_out: RouterOutput, detach_prev: bool = False) -> None:
-        self.router_outputs.append(router_out)
-        self.prev_router_logits = router_out.logits.detach() if detach_prev else router_out.logits
+    def get_prev_logits(self, layer_idx: int) -> Optional[torch.Tensor]:
+        return self._layer_logits.get(layer_idx - 1)
+
+    def record(self, layer_idx: int, router_out: RouterOutput, detach_prev: bool = True) -> None:
+        # Idempotent under gradient-checkpointing backward recomputation: preserve forward
+        # router outputs and per-layer logits so recomputed tensors match forward metadata.
+        if layer_idx in self._layer_logits:
+            return
+        detached = router_out.logits.detach()
+        self._layer_logits[layer_idx] = detached
+        self._router_outputs_by_layer[layer_idx] = router_out
+        self._latest_logits = detached if detach_prev else router_out.logits
 
     def summary(self) -> Dict[str, float]:
-        if not self.router_outputs:
+        outs = self.router_outputs
+        if not outs:
             return {}
-        zero_ratios = [float(r.hard_zero_ratio.item()) for r in self.router_outputs]
-        eff_k = [float(r.effective_active_ffn_per_token.item()) for r in self.router_outputs]
-        entropies = [float(r.load_balance_entropy.item()) for r in self.router_outputs]
+        zero_ratios = [float(r.hard_zero_ratio.item()) for r in outs]
+        eff_k = [float(r.effective_active_ffn_per_token.item()) for r in outs]
+        entropies = [float(r.load_balance_entropy.item()) for r in outs]
         return {
             "mean_zero_ratio": sum(zero_ratios) / len(zero_ratios),
             "mean_effective_active_experts": sum(eff_k) / len(eff_k),
@@ -393,20 +413,181 @@ def save_converted_q1moe_checkpoint(
     return out
 
 
+def _build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESparseBlock:
+    """Build an empty Q1MoESparseBlock shell for zero-OOM checkpoint loading."""
+    experts = nn.ModuleList()
+    for e_idx in range(spec.num_experts):
+        tag = f"L{spec.layer_idx}.E{e_idx}"
+        experts.append(
+            SwiGLUBundleExpert(
+                TernaryG128Linear(
+                    spec.hidden_size,
+                    spec.moe_intermediate_size,
+                    bias=False,
+                    group_size=cfg.ternary.group_size,
+                    hadamard_rotation=cfg.ternary.hadamard_rotation,
+                    layer_tag=f"{tag}.gate",
+                    seed=cfg.ternary.seed,
+                    ste_mode=cfg.ternary.ste_mode,
+                ),
+                TernaryG128Linear(
+                    spec.hidden_size,
+                    spec.moe_intermediate_size,
+                    bias=False,
+                    group_size=cfg.ternary.group_size,
+                    hadamard_rotation=cfg.ternary.hadamard_rotation,
+                    layer_tag=f"{tag}.up",
+                    seed=cfg.ternary.seed,
+                    ste_mode=cfg.ternary.ste_mode,
+                ),
+                TernaryG128Linear(
+                    spec.moe_intermediate_size,
+                    spec.hidden_size,
+                    bias=False,
+                    group_size=cfg.ternary.group_size,
+                    hadamard_rotation=cfg.ternary.hadamard_rotation,
+                    layer_tag=f"{tag}.down",
+                    seed=cfg.ternary.seed,
+                    ste_mode=cfg.ternary.ste_mode,
+                ),
+            )
+        )
+
+    shared_exp = None
+    if spec.shared_expert_attr is not None:
+        raw_shared = getattr(spec.moe_module, spec.shared_expert_attr)
+        if hasattr(raw_shared, "gate_proj"):
+            sh_inter = int(raw_shared.gate_proj.out_features)
+            if cfg.ternary.quantize_shared_experts:
+                tag = f"L{spec.layer_idx}.shexp"
+                shared_exp = SwiGLUBundleExpert(
+                    TernaryG128Linear(
+                        spec.hidden_size,
+                        sh_inter,
+                        bias=False,
+                        group_size=cfg.ternary.group_size,
+                        hadamard_rotation=cfg.ternary.hadamard_rotation,
+                        layer_tag=f"{tag}.gate",
+                        seed=cfg.ternary.seed,
+                        ste_mode=cfg.ternary.ste_mode,
+                    ),
+                    TernaryG128Linear(
+                        spec.hidden_size,
+                        sh_inter,
+                        bias=False,
+                        group_size=cfg.ternary.group_size,
+                        hadamard_rotation=cfg.ternary.hadamard_rotation,
+                        layer_tag=f"{tag}.up",
+                        seed=cfg.ternary.seed,
+                        ste_mode=cfg.ternary.ste_mode,
+                    ),
+                    TernaryG128Linear(
+                        sh_inter,
+                        spec.hidden_size,
+                        bias=False,
+                        group_size=cfg.ternary.group_size,
+                        hadamard_rotation=cfg.ternary.hadamard_rotation,
+                        layer_tag=f"{tag}.down",
+                        seed=cfg.ternary.seed,
+                        ste_mode=cfg.ternary.ste_mode,
+                    ),
+                )
+            else:
+                shared_exp = raw_shared
+
+    shared_gate = nn.Linear(spec.hidden_size, 1, bias=False) if spec.shared_expert_gate_attr else None
+    zero_experts, zero_types = build_zero_computation_experts(spec.hidden_size, cfg.moe_pp)
+    router = HeteroTernaryRouter(
+        hidden_size=spec.hidden_size,
+        num_ffn_experts=spec.num_experts,
+        top_k=spec.top_k,
+        norm_topk_prob=spec.norm_topk_prob,
+        layer_idx=spec.layer_idx,
+        moe_pp_cfg=cfg.moe_pp,
+        tc_cfg=cfg.tc_moe,
+        pretrained_gate_weight=torch.zeros((spec.num_experts, spec.hidden_size), dtype=torch.float32),
+    )
+    return Q1MoESparseBlock(
+        layer_idx=spec.layer_idx,
+        hidden_size=spec.hidden_size,
+        experts=experts,
+        router=router,
+        zero_experts=zero_experts,
+        zero_expert_types=zero_types,
+        shared_expert=shared_exp,
+        shared_expert_gate=shared_gate,
+        merge_opposite_signs=cfg.tc_moe.merge_opposite_signs,
+        return_tuple=spec.mlp_returns_tuple,
+        odp_threshold=cfg.mc_moe.odp_threshold if cfg.mc_moe.enabled else 0.0,
+    )
+
+
 def load_converted_q1moe_checkpoint(
     checkpoint_dir: str | Path,
     device: str = "cpu",
 ) -> Tuple[nn.Module, Q1MoEConfig]:
-    """Reconstruct a converted Q1MoE model from saved checkpoint directory."""
+    """Reconstruct a converted Q1MoE model using meta-shell loading without FP32 OOM."""
+    from accelerate import init_empty_weights
     from transformers import AutoConfig, AutoModelForCausalLM
 
     ckpt = Path(checkpoint_dir)
     cfg = Q1MoEConfig.load(ckpt / "q1moe_config.json")
     hf_cfg = AutoConfig.from_pretrained(ckpt)
-    model = AutoModelForCausalLM.from_config(hf_cfg)
-    model, _ = convert_moe_model(model, cfg, calibration_batches=None)
+
+    with init_empty_weights():
+        model = AutoModelForCausalLM.from_config(hf_cfg)
+
+    specs = inspect_moe_model(model)
+    tracker = Q1MoERuntimeTracker()
+    for spec in specs:
+        block = _build_empty_moe_layer_shell(spec, cfg)
+        block._runtime_tracker = tracker
+        setattr(spec.layer_module, spec.moe_attr_name, block)
+
+    if cfg.ternary.quantize_attention:
+        for layer_idx, layer in enumerate(find_decoder_layers(model)):
+            attn = getattr(layer, "self_attn", None)
+            if attn is None:
+                continue
+            for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                proj = getattr(attn, proj_name, None)
+                if isinstance(proj, nn.Linear):
+                    setattr(
+                        attn,
+                        proj_name,
+                        TernaryG128Linear(
+                            proj.in_features,
+                            proj.out_features,
+                            bias=proj.bias is not None,
+                            group_size=cfg.ternary.group_size,
+                            hadamard_rotation=cfg.ternary.hadamard_rotation,
+                            layer_tag=f"L{layer_idx}.attn.{proj_name}",
+                            seed=cfg.ternary.seed,
+                            ste_mode=cfg.ternary.ste_mode,
+                        ),
+                    )
+
     state_dict = torch.load(ckpt / "q1moe_model.pt", map_location="cpu", weights_only=True)
-    model.load_state_dict(state_dict, strict=True)
+    model.load_state_dict(state_dict, strict=True, assign=True)
+    del state_dict
+
+    if getattr(hf_cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
+        model.tie_weights()
+
+    for mod in model.modules():
+        for b_name, buf in list(mod.named_buffers(recurse=False)):
+            if buf is not None and getattr(buf, "is_meta", False):
+                if b_name == "inv_freq" and hasattr(mod, "rope_init_fn"):
+                    inv_freq, _ = mod.rope_init_fn(hf_cfg, device="cpu")
+                    mod.register_buffer("inv_freq", inv_freq, persistent=False)
+                else:
+                    mod.register_buffer(
+                        b_name,
+                        torch.zeros(buf.shape, dtype=buf.dtype, device="cpu"),
+                        persistent=False,
+                    )
+
+    _attach_tracker_reset_hook(model, tracker)
     return model.to(device), cfg
 
 

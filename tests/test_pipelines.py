@@ -79,3 +79,49 @@ def test_retro_trainer_and_auto_feedback_pipeline(tmp_path):
     assert report_path.exists()
     assert len(report.cycles) >= 2
     assert report.best_zero_ratio > 0.0
+
+
+def test_bfloat16_gradient_checkpointing_retro_train_and_zero_oom_reload(tmp_path):
+    from q1moe.models.converter import (
+        load_converted_q1moe_checkpoint,
+        save_converted_q1moe_checkpoint,
+    )
+
+    torch.manual_seed(21)
+    hf_cfg = Qwen2MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=16,
+        num_experts_per_tok=4,
+        norm_topk_prob=True,
+    )
+    teacher = Qwen2MoeForCausalLM(hf_cfg).to(torch.bfloat16)
+    batches = [torch.randint(0, 128, (2, 32))]
+    cache = TeacherDistillationCache.build_from_model(teacher, batches, topk=16, device="cpu")
+
+    qcfg = Q1MoEConfig()
+    qcfg.mc_moe.target_avg_bits = 1.75
+    qcfg.retro_train.gradient_checkpointing = True
+    qcfg.retro_train.batch_size = 2
+    qcfg.retro_train.steps_per_cycle = 5
+    qcfg.auto_feedback.max_cycles = 2
+    qcfg.auto_feedback.max_kl_div = 2.0
+
+    student, _ = convert_moe_model(teacher, qcfg)
+    ckpt_dir = tmp_path / "bf16_ckpt"
+    save_converted_q1moe_checkpoint(student, qcfg, ckpt_dir)
+
+    reloaded, _ = load_converted_q1moe_checkpoint(ckpt_dir, device="cpu")
+    af = AutoFeedbackPipeline(reloaded, qcfg)
+    report = af.run(cache=cache, steps_per_cycle=5, verbose=False)
+    assert len(report.cycles) == 3
+    reloaded.eval()
+    with torch.no_grad():
+        logits = reloaded(input_ids=batches[0], use_cache=False).logits
+    assert torch.isfinite(logits).all()
