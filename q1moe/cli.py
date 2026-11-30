@@ -18,7 +18,7 @@ def _build_calibration_batches(model_id: str, batch_size: int = 2, seq_len: int 
     return build_chatml_calibration_batches(model_id, batch_size=batch_size, seq_len=seq_len)
 
 
-def _run_unseen_sanity_check(model_id: str, model, device: str) -> str:
+def _run_unseen_sanity_check(model_id: str, model, device, max_new_tokens: int = 80) -> str:
     import torch
     from transformers import AutoTokenizer
 
@@ -31,7 +31,7 @@ def _run_unseen_sanity_check(model_id: str, model, device: str) -> str:
     inputs = tok(prompt, return_tensors="pt").to(device)
     model.eval()
     with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=80, do_sample=False)
+        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
     return tok.decode(out[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True).strip()
 
 
@@ -80,6 +80,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     from q1moe.config import Q1MoEConfig
     from q1moe.models.converter import (
         convert_moe_model,
+        format_compression_summary,
         save_converted_q1moe_checkpoint,
         stream_convert_hf_checkpoint,
     )
@@ -120,6 +121,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16)
         model, report = convert_moe_model(model, cfg)
         save_converted_q1moe_checkpoint(model, cfg, args.out)
+    print(format_compression_summary(report), flush=True)
     print(json.dumps(report, indent=2))
     return 0
 
@@ -158,19 +160,47 @@ def _cmd_auto_feedback(args: argparse.Namespace) -> int:
 
 def _cmd_export_gguf(args: argparse.Namespace) -> int:
     from q1moe.export.gguf_writer import export_q1moe_to_gguf
-    from q1moe.models.converter import load_converted_q1moe_checkpoint
+    from q1moe.models.converter import (
+        _model_storage_stats,
+        format_compression_summary,
+        load_converted_q1moe_checkpoint,
+    )
 
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device="cpu")
+    stats = _model_storage_stats(model)
     out_file = export_q1moe_to_gguf(model, cfg, args.out, mode=args.mode)
-    print(json.dumps({"gguf_path": str(out_file), "bytes": out_file.stat().st_size, "mode": args.mode}, indent=2))
+    gguf_bytes = out_file.stat().st_size
+    gguf_gb = gguf_bytes / (1024**3)
+    orig_gb = float(stats.get("estimated_fp16_gb", 0.0))
+    gguf_comp_pct = ((1.0 - (gguf_gb / orig_gb)) * 100.0) if orig_gb > 0 else 0.0
+    gguf_comp_ratio = (orig_gb / gguf_gb) if gguf_gb > 0 else 1.0
+    print(format_compression_summary(stats, gguf_bytes=gguf_bytes), flush=True)
+    print(
+        json.dumps(
+            {
+                "gguf_path": str(out_file),
+                "bytes": gguf_bytes,
+                "gguf_size_gb": gguf_gb,
+                "original_fp16_gb": orig_gb,
+                "gguf_compression_pct": gguf_comp_pct,
+                "gguf_compression_ratio": gguf_comp_ratio,
+                "routed_experts_compression_pct": stats.get("routed_experts_compression_pct", 0.0),
+                "routed_experts_compression_ratio": stats.get("routed_experts_compression_ratio", 1.0),
+                "mode": args.mode,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
 def _cmd_run_all(args: argparse.Namespace) -> int:
     from q1moe.config import Q1MoEConfig
+    from q1moe.device import is_xla_device, resolve_device
     from q1moe.export.gguf_writer import export_q1moe_to_gguf
     from q1moe.models.converter import (
         _model_storage_stats,
+        format_compression_summary,
         load_converted_q1moe_checkpoint,
         save_converted_q1moe_checkpoint,
         stream_convert_hf_checkpoint,
@@ -180,9 +210,12 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
 
     cfg = Q1MoEConfig.load(args.config) if args.config else Q1MoEConfig()
     cfg.base_model_id = args.model
-    cfg.retro_train.gradient_checkpointing = True
+    target_dev = resolve_device(args.device)
+    xla_mode = is_xla_device(target_dev)
+    cfg.retro_train.gradient_checkpointing = not xla_mode
     cfg.retro_train.steps_per_cycle = args.steps_per_cycle
     cfg.auto_feedback.max_cycles = args.cycles
+    print(f"[q1moe] Using device: {target_dev}", flush=True)
 
     out_dir = Path(args.out)
     init_dir = out_dir / "init"
@@ -193,7 +226,7 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
         print(f"[q1moe] Stage 1/3: Resuming from existing checkpoint {init_dir} and {cache_path}...", flush=True)
         model, loaded_cfg = load_converted_q1moe_checkpoint(init_dir, device="cpu")
         cfg = loaded_cfg
-        cfg.retro_train.gradient_checkpointing = True
+        cfg.retro_train.gradient_checkpointing = not xla_mode
         cfg.retro_train.steps_per_cycle = args.steps_per_cycle
         cfg.auto_feedback.max_cycles = args.cycles
         cache = TeacherDistillationCache.load(cache_path)
@@ -209,7 +242,7 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
             args.model,
             init_dir,
             cfg,
-            device=args.device,
+            device=target_dev,
             calibration_batches=calib_batches,
             calibration_masks=calib_masks,
             return_teacher_cache=True,
@@ -218,24 +251,54 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
         cache.save(cache_path)
 
     print("[q1moe] Stage 2/3: Running Auto-Feedback + Retro-Training...", flush=True)
-    model = model.to(args.device)
+    model = model.to(target_dev)
     af = AutoFeedbackPipeline(model, cfg)
     af_report = af.run(cache=cache, steps_per_cycle=args.steps_per_cycle)
     af_report.save_json(tuned_dir / "auto_feedback_report.json")
     save_converted_q1moe_checkpoint(model, cfg, tuned_dir)
 
-    sanity_text = _run_unseen_sanity_check(args.model, model, args.device)
+    if xla_mode:
+        # Avoid per-token dynamic-length XLA recompilations during autoregressive generation
+        model_gen = model.to("cpu")
+        sanity_text = _run_unseen_sanity_check(args.model, model_gen, "cpu", max_new_tokens=48)
+        model_cpu = model_gen
+    else:
+        sanity_text = _run_unseen_sanity_check(args.model, model, target_dev)
+        model_cpu = model.to("cpu")
     print(f"[q1moe] Unseen Sanity Output:\n{sanity_text}", flush=True)
 
     print(f"[q1moe] Stage 3/3: Exporting GGUF ({args.mode}) -> {args.gguf}...", flush=True)
-    gguf_path = export_q1moe_to_gguf(model.to("cpu"), cfg, args.gguf, mode=args.mode)
+    gguf_path = export_q1moe_to_gguf(model_cpu, cfg, args.gguf, mode=args.mode)
+    gguf_bytes = gguf_path.stat().st_size
+    gguf_gb = gguf_bytes / (1024**3)
+    orig_gb = float(conv_report.get("estimated_fp16_gb", 0.0))
+    gguf_comp_pct = ((1.0 - (gguf_gb / orig_gb)) * 100.0) if orig_gb > 0 else 0.0
+    gguf_comp_ratio = (orig_gb / gguf_gb) if gguf_gb > 0 else 1.0
+    print(format_compression_summary(conv_report, gguf_bytes=gguf_bytes), flush=True)
 
     summary = {
+        "device": str(target_dev),
         "conversion": conv_report,
+        "compression": {
+            "original_fp16_gb": orig_gb,
+            "q1moe_storage_gb": conv_report.get("q1moe_storage_gb", 0.0),
+            "total_compression_pct": conv_report.get("total_compression_pct", 0.0),
+            "total_compression_ratio": conv_report.get("total_compression_ratio", 1.0),
+            "routed_experts_fp16_gb": conv_report.get("routed_experts_fp16_gb", 0.0),
+            "routed_experts_compressed_gb": conv_report.get("routed_experts_compressed_gb", 0.0),
+            "routed_experts_compression_pct": conv_report.get("routed_experts_compression_pct", 0.0),
+            "routed_experts_compression_ratio": conv_report.get("routed_experts_compression_ratio", 1.0),
+            "routed_experts_bpw": conv_report.get("routed_experts_bpw", 16.0),
+            "all_experts_compression_pct": conv_report.get("all_experts_compression_pct", 0.0),
+            "all_experts_compression_ratio": conv_report.get("all_experts_compression_ratio", 1.0),
+            "gguf_size_gb": gguf_gb,
+            "gguf_compression_pct": gguf_comp_pct,
+            "gguf_compression_ratio": gguf_comp_ratio,
+        },
         "auto_feedback": af_report.to_dict(),
         "unseen_sanity_output": sanity_text,
         "gguf_path": str(gguf_path),
-        "gguf_size_gb": gguf_path.stat().st_size / (1024**3),
+        "gguf_size_gb": gguf_gb,
     }
     print(json.dumps(summary, indent=2))
     return 0
@@ -266,7 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--out", required=True)
     p_conv.add_argument("--config", default=None)
     p_conv.add_argument("--streaming", action="store_true")
-    p_conv.add_argument("--device", default="cpu")
+    p_conv.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_conv.add_argument("--save-teacher-cache", default=None)
     p_conv.add_argument("--keep-shards", action="store_true")
     p_conv.set_defaults(func=_cmd_convert)
@@ -276,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt.add_argument("--cache", required=True)
     p_rt.add_argument("--out", required=True)
     p_rt.add_argument("--steps", type=int, default=50)
-    p_rt.add_argument("--device", default="cpu")
+    p_rt.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_rt.set_defaults(func=_cmd_retro_train)
 
     p_af = sub.add_parser("auto-feedback", help="Run closed-loop Auto-Feedback optimization")
@@ -285,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_af.add_argument("--out", required=True)
     p_af.add_argument("--cycles", type=int, default=None)
     p_af.add_argument("--steps-per-cycle", type=int, default=None)
-    p_af.add_argument("--device", default="cpu")
+    p_af.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_af.set_defaults(func=_cmd_auto_feedback)
 
     p_gguf = sub.add_parser("export-gguf", help="Export converted checkpoint to GGUF v3")
@@ -299,7 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--out", default="checkpoints/run_all")
     p_all.add_argument("--gguf", default="checkpoints/qwen15-moe-q1moe.gguf")
     p_all.add_argument("--config", default=None)
-    p_all.add_argument("--device", default="cuda")
+    p_all.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_all.add_argument("--cycles", type=int, default=3)
     p_all.add_argument("--steps-per-cycle", type=int, default=25)
     p_all.add_argument("--mode", choices=["q1moe_native", "stock_compat"], default="q1moe_native")

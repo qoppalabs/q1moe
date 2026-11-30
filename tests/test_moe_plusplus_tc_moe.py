@@ -132,3 +132,52 @@ def test_zero_shock_router_init_preserves_large_negative_logits():
     w_pruned, idx_pruned = online_dynamic_pruning(w_in, idx_in, zero_expert_idx=120, odp_threshold=0.2)
     assert idx_pruned[0, 2].item() == 120
     assert torch.allclose(w_pruned.sum(dim=-1), w_in.sum(dim=-1), atol=1e-6)
+
+
+def test_xla_static_dispatch_matches_dynamic_and_propagates_grads():
+    torch.manual_seed(21)
+    t_cfg = TernaryG128Config(group_size=128)
+    experts = nn.ModuleList([
+        SwiGLUBundleExpert(
+            TernaryG128Linear.from_linear(nn.Linear(128, 128, bias=False), t_cfg, f"sx{i}.g"),
+            TernaryG128Linear.from_linear(nn.Linear(128, 128, bias=False), t_cfg, f"sx{i}.u"),
+            TernaryG128Linear.from_linear(nn.Linear(128, 128, bias=False), t_cfg, f"sx{i}.d"),
+        )
+        for i in range(4)
+    ])
+    shared_exp = SwiGLUBundleExpert(
+        nn.Linear(128, 128, bias=False),
+        nn.Linear(128, 128, bias=False),
+        nn.Linear(128, 128, bias=False),
+    )
+    moe_pp = MoEPlusPlusConfig()
+    tc = TCMoEConfig(enabled=True, neg_init_bias=-0.2, merge_opposite_signs=True)
+    router = HeteroTernaryRouter(128, 4, top_k=2, norm_topk_prob=False, layer_idx=1, moe_pp_cfg=moe_pp, tc_cfg=tc)
+    with torch.no_grad():
+        router.gate_res_beta.fill_(0.05)
+
+    z_exps, z_types = build_zero_computation_experts(128, moe_pp)
+    block = Q1MoESparseBlock(
+        layer_idx=1,
+        hidden_size=128,
+        experts=experts,
+        router=router,
+        zero_experts=z_exps,
+        zero_expert_types=z_types,
+        shared_expert=shared_exp,
+        merge_opposite_signs=True,
+        static_dispatch=False,
+    )
+
+    x_dyn = torch.randn(5, 128, requires_grad=True)
+    y_dyn = block(x_dyn)
+
+    block.static_dispatch = True
+    x_stat = x_dyn.detach().clone().requires_grad_(True)
+    y_stat = block(x_stat)
+    assert block.last_ffn_expert_calls == 4
+    assert torch.allclose(y_dyn, y_stat, atol=1e-5)
+
+    y_stat.pow(2).mean().backward()
+    assert x_stat.grad is not None and torch.isfinite(x_stat.grad).all()
+    assert router.weight.grad is not None and router.weight.grad.abs().sum() > 0

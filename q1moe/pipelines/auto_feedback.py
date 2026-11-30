@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from q1moe.config import Q1MoEConfig
+from q1moe.device import mark_step_if_xla
 from q1moe.losses.moe_losses import compute_sparse_kd_loss
 from q1moe.models.tc_router import Q1MoESparseBlock
 from q1moe.pipelines.retro_trainer import RetroTrainer
@@ -113,14 +114,16 @@ class AutoFeedbackPipeline:
         measured_tokens = 0
 
         t0 = time.perf_counter()
-        with torch.inference_mode():
+        with torch.no_grad():
             for ids, mask, t_vals, t_idx in cache.iter_masked_batches(self.cfg.retro_train.batch_size, shuffle=False):
                 ids_dev = ids.to(device)
                 mask_dev = mask.to(device)
                 out = self.model(input_ids=ids_dev, attention_mask=mask_dev, use_cache=False)
                 logits = out.logits
-                measured_tokens += int(mask_dev.sum().item())
+                batch_toks_t = mask_dev.sum()
 
+                loss_t = None
+                shift_toks_t = None
                 if ids_dev.shape[1] > 1:
                     shift_logits = logits[:, :-1, :].float()
                     shift_mask = mask_dev[:, 1:].bool()
@@ -129,23 +132,28 @@ class AutoFeedbackPipeline:
                         ids_dev[:, 1:].long(),
                         torch.full_like(ids_dev[:, 1:].long(), -100),
                     )
-                    loss = F.cross_entropy(
+                    loss_t = F.cross_entropy(
                         shift_logits.reshape(-1, shift_logits.shape[-1]),
                         shift_labels.reshape(-1),
                         ignore_index=-100,
                         reduction="sum",
                     )
-                    total_nll += float(loss.item())
-                    total_tokens += int(shift_mask.sum().item())
+                    shift_toks_t = shift_mask.sum()
 
-                kl = compute_sparse_kd_loss(
+                kl_t = compute_sparse_kd_loss(
                     logits,
                     t_vals.to(device),
                     t_idx.to(device),
                     temperature=1.0,
                     attention_mask=mask_dev,
                 )
-                kl_sum += float(kl.item())
+                mark_step_if_xla(device)
+
+                measured_tokens += int(batch_toks_t.item())
+                if loss_t is not None and shift_toks_t is not None:
+                    total_nll += float(loss_t.item())
+                    total_tokens += int(shift_toks_t.item())
+                kl_sum += float(kl_t.item())
                 kl_batches += 1
 
                 tracker = getattr(self.model, "q1moe_tracker", None)

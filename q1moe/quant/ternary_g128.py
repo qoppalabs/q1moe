@@ -101,10 +101,9 @@ def quantize_ternary_g128(
             err = (h_groups * (w_groups - delta * trit_cand) ** 2).sum(dim=-1)
 
         better = err < best_err
-        if better.any():
-            best_err = torch.where(better, err, best_err)
-            best_trits = torch.where(better.unsqueeze(-1), trit_cand, best_trits)
-            best_scales = torch.where(better.unsqueeze(-1), delta, best_scales)
+        best_err = torch.where(better, err, best_err)
+        best_trits = torch.where(better.unsqueeze(-1), trit_cand, best_trits)
+        best_scales = torch.where(better.unsqueeze(-1), delta, best_scales)
 
     for _ in range(max(alt_iters, 0)):
         safe_scale = torch.where(best_scales.abs() > 1e-8, best_scales, torch.ones_like(best_scales))

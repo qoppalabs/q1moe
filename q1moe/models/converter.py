@@ -16,6 +16,12 @@ import torch.nn as nn
 from safetensors import safe_open
 
 from q1moe.config import Q1MoEConfig
+from q1moe.device import (
+    empty_device_cache,
+    mark_step_if_xla,
+    resolve_device,
+    safetensors_open_device,
+)
 from q1moe.models.inspector import MoELayerSpec, find_decoder_layers, inspect_moe_model
 from q1moe.models.tc_router import (
     HeteroTernaryRouter,
@@ -284,16 +290,36 @@ def _convert_single_moe_layer(
     )
 
 
+def _module_storage_breakdown(mod: nn.Module) -> Tuple[int, int, int]:
+    """Return (fp16_bytes, compressed_bytes, weight_count) for an expert submodule or Linear."""
+    fp16_bytes = 0
+    comp_bytes = 0
+    weight_count = 0
+    for sub in mod.modules():
+        if isinstance(sub, TernaryG128Linear):
+            w_cnt = sub.out_features * sub.in_features
+            b_cnt = sub.bias.numel() if sub.bias is not None else 0
+            fp16_bytes += (w_cnt + b_cnt) * 2
+            comp_bytes += sub.memory_bytes()
+            weight_count += w_cnt
+        elif isinstance(sub, nn.Linear):
+            w_cnt = sub.weight.numel()
+            b_cnt = sub.bias.numel() if sub.bias is not None else 0
+            b_sz = (w_cnt + b_cnt) * 2
+            fp16_bytes += b_sz
+            comp_bytes += b_sz
+            weight_count += w_cnt
+    return fp16_bytes, comp_bytes, weight_count
+
+
 def _model_storage_stats(model: nn.Module) -> Dict[str, float]:
     total_bytes = 0
     ternary_bytes = 0
     ternary_weights = 0
     other_params = 0
-    visited_ternary = set()
 
     for mod in model.modules():
         if isinstance(mod, TernaryG128Linear):
-            visited_ternary.add(id(mod))
             b = mod.memory_bytes()
             total_bytes += b
             ternary_bytes += b
@@ -312,13 +338,109 @@ def _model_storage_stats(model: nn.Module) -> Dict[str, float]:
                 other_params -= mod.latent_weight.numel()
 
     total_bytes += max(other_params, 0) * 2  # FP16 non-ternary parameters
+    fp16_total_bytes = ternary_weights * 2 + max(other_params, 0) * 2
     bpw = (ternary_bytes * 8.0 / ternary_weights) if ternary_weights > 0 else 16.0
+
+    routed_fp16_b = 0
+    routed_comp_b = 0
+    routed_weights = 0
+    shared_fp16_b = 0
+    shared_comp_b = 0
+    shared_weights = 0
+
+    for mod in model.modules():
+        if isinstance(mod, Q1MoESparseBlock):
+            rf, rc, rw = _module_storage_breakdown(mod.experts)
+            routed_fp16_b += rf
+            routed_comp_b += rc
+            routed_weights += rw
+            if mod.shared_expert is not None:
+                sf, sc, sw = _module_storage_breakdown(mod.shared_expert)
+                shared_fp16_b += sf
+                shared_comp_b += sc
+                shared_weights += sw
+
+    all_exp_fp16_b = routed_fp16_b + shared_fp16_b
+    all_exp_comp_b = routed_comp_b + shared_comp_b
+    all_exp_weights = routed_weights + shared_weights
+
+    gib = float(1024**3)
+    est_fp16_gb = fp16_total_bytes / gib
+    q1moe_gb = total_bytes / gib
+    saved_gb = max(fp16_total_bytes - total_bytes, 0) / gib
+    tot_comp_pct = ((1.0 - (total_bytes / fp16_total_bytes)) * 100.0) if fp16_total_bytes > 0 else 0.0
+    tot_comp_ratio = (fp16_total_bytes / total_bytes) if total_bytes > 0 else 1.0
+
+    r_fp16_gb = routed_fp16_b / gib
+    r_comp_gb = routed_comp_b / gib
+    r_saved_gb = max(routed_fp16_b - routed_comp_b, 0) / gib
+    r_bpw = (routed_comp_b * 8.0 / routed_weights) if routed_weights > 0 else 16.0
+    r_pct = ((1.0 - (routed_comp_b / routed_fp16_b)) * 100.0) if routed_fp16_b > 0 else 0.0
+    r_ratio = (routed_fp16_b / routed_comp_b) if routed_comp_b > 0 else 1.0
+
+    a_fp16_gb = all_exp_fp16_b / gib
+    a_comp_gb = all_exp_comp_b / gib
+    a_saved_gb = max(all_exp_fp16_b - all_exp_comp_b, 0) / gib
+    a_bpw = (all_exp_comp_b * 8.0 / all_exp_weights) if all_exp_weights > 0 else 16.0
+    a_pct = ((1.0 - (all_exp_comp_b / all_exp_fp16_b)) * 100.0) if all_exp_fp16_b > 0 else 0.0
+    a_ratio = (all_exp_fp16_b / all_exp_comp_b) if all_exp_comp_b > 0 else 1.0
+
     return {
-        "estimated_fp16_gb": (ternary_weights * 2 + max(other_params, 0) * 2) / (1024**3),
-        "q1moe_storage_gb": total_bytes / (1024**3),
+        "estimated_fp16_gb": est_fp16_gb,
+        "q1moe_storage_gb": q1moe_gb,
+        "compressed_saved_gb": saved_gb,
+        "total_compression_pct": tot_comp_pct,
+        "total_compression_ratio": tot_comp_ratio,
         "ternary_effective_bpw": bpw,
         "ternary_weight_count": float(ternary_weights),
+        "routed_experts_fp16_gb": r_fp16_gb,
+        "routed_experts_compressed_gb": r_comp_gb,
+        "routed_experts_saved_gb": r_saved_gb,
+        "routed_experts_bpw": r_bpw,
+        "routed_experts_compression_pct": r_pct,
+        "routed_experts_compression_ratio": r_ratio,
+        "all_experts_fp16_gb": a_fp16_gb,
+        "all_experts_compressed_gb": a_comp_gb,
+        "all_experts_saved_gb": a_saved_gb,
+        "all_experts_bpw": a_bpw,
+        "all_experts_compression_pct": a_pct,
+        "all_experts_compression_ratio": a_ratio,
     }
+
+
+def format_compression_summary(stats: Dict[str, Any], gguf_bytes: Optional[int] = None) -> str:
+    """Format model & expert compression sizes and rates into a readable summary."""
+    gib = float(1024**3)
+    orig_gb = float(stats.get("estimated_fp16_gb", 0.0))
+    comp_gb = float(stats.get("q1moe_storage_gb", 0.0))
+    tot_pct = float(stats.get("total_compression_pct", 0.0))
+    tot_ratio = float(stats.get("total_compression_ratio", 1.0))
+
+    r_orig = float(stats.get("routed_experts_fp16_gb", 0.0))
+    r_comp = float(stats.get("routed_experts_compressed_gb", 0.0))
+    r_pct = float(stats.get("routed_experts_compression_pct", 0.0))
+    r_ratio = float(stats.get("routed_experts_compression_ratio", 1.0))
+    r_bpw = float(stats.get("routed_experts_bpw", 16.0))
+
+    a_orig = float(stats.get("all_experts_fp16_gb", 0.0))
+    a_comp = float(stats.get("all_experts_compressed_gb", 0.0))
+    a_pct = float(stats.get("all_experts_compression_pct", 0.0))
+    a_ratio = float(stats.get("all_experts_compression_ratio", 1.0))
+
+    lines = [
+        "[q1moe] === Compression Summary ===",
+        f"[q1moe] Total Model (FP16 -> Q1MoE) : {orig_gb:.2f} GiB -> {comp_gb:.2f} GiB | Compression Taxa: {tot_pct:.2f}% ({tot_ratio:.2f}x)",
+        f"[q1moe] Routed Experts Compressed   : {r_orig:.2f} GiB -> {r_comp:.2f} GiB | Expert Taxa: {r_pct:.2f}% ({r_ratio:.2f}x @ {r_bpw:.2f} bpw)",
+        f"[q1moe] All Experts (Routed+Shared) : {a_orig:.2f} GiB -> {a_comp:.2f} GiB | Compression Taxa: {a_pct:.2f}% ({a_ratio:.2f}x)",
+    ]
+    if gguf_bytes is not None and gguf_bytes > 0:
+        gguf_gb = gguf_bytes / gib
+        g_pct = ((1.0 - (gguf_gb / orig_gb)) * 100.0) if orig_gb > 0 else 0.0
+        g_ratio = (orig_gb / gguf_gb) if gguf_gb > 0 else 1.0
+        lines.append(
+            f"[q1moe] Exported GGUF Size          : {gguf_gb:.2f} GiB | GGUF Compression Taxa: {g_pct:.2f}% ({g_ratio:.2f}x)"
+        )
+    return "\n".join(lines)
 
 
 def convert_moe_model(
@@ -588,7 +710,8 @@ def load_converted_q1moe_checkpoint(
                     )
 
     _attach_tracker_reset_hook(model, tracker)
-    return model.to(device), cfg
+    target_dev = resolve_device(device)
+    return model.to(target_dev), cfg
 
 
 _STAGE_LAYER_RE = re.compile(r"^(?:model\.layers|layers|transformer\.h)\.(\d+)\.")
@@ -675,7 +798,9 @@ class _ShardSource:
             )
         return staged
 
-    def load_non_layer_tensors(self, device: str = "cpu") -> Dict[str, torch.Tensor]:
+    def load_non_layer_tensors(self, device: Any = "cpu") -> Dict[str, torch.Tensor]:
+        target_dev = resolve_device(device)
+        open_dev = safetensors_open_device(target_dev)
         tensors: Dict[str, torch.Tensor] = {}
         if self.weight_map is not None:
             needed: Dict[str, List[str]] = {}
@@ -683,18 +808,22 @@ class _ShardSource:
                 if not _STAGE_LAYER_RE.match(key):
                     needed.setdefault(shard_name, []).append(key)
             for shard_name, keys in needed.items():
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=device) as f:
+                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
                     for k in keys:
-                        tensors[k] = f.get_tensor(k)
+                        t = f.get_tensor(k)
+                        tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
         else:
             for shard_name in self.shard_names:
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=device) as f:
+                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
                     for k in f.keys():
                         if not _STAGE_LAYER_RE.match(k):
-                            tensors[k] = f.get_tensor(k)
+                            t = f.get_tensor(k)
+                            tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
         return tensors
 
-    def load_prefix_tensors(self, prefix: str, device: str) -> Dict[str, torch.Tensor]:
+    def load_prefix_tensors(self, prefix: str, device: Any) -> Dict[str, torch.Tensor]:
+        target_dev = resolve_device(device)
+        open_dev = safetensors_open_device(target_dev)
         tensors: Dict[str, torch.Tensor] = {}
         if self.weight_map is not None:
             needed: Dict[str, List[str]] = {}
@@ -702,15 +831,17 @@ class _ShardSource:
                 if key.startswith(prefix):
                     needed.setdefault(shard_name, []).append(key)
             for shard_name, keys in needed.items():
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=device) as f:
+                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
                     for k in keys:
-                        tensors[k] = f.get_tensor(k)
+                        t = f.get_tensor(k)
+                        tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
         else:
             for shard_name in self.shard_names:
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=device) as f:
+                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
                     for k in f.keys():
                         if k.startswith(prefix):
-                            tensors[k] = f.get_tensor(k)
+                            t = f.get_tensor(k)
+                            tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
         return tensors
 
     def release_stage(self, stage: int, force_evict: bool = False) -> None:
@@ -832,6 +963,7 @@ def stream_convert_hf_checkpoint(
 
     out_dir_path = Path(output_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
+    target_dev = resolve_device(device)
     source = _ShardSource(
         model_id_or_path,
         cache_dir=cache_dir,
@@ -881,22 +1013,23 @@ def stream_convert_hf_checkpoint(
         causal_masks_list: List[Dict[str, Optional[torch.Tensor]]] = []
         if calibration_batches:
             calib_h = []
-            embed = inner_model.embed_tokens.to(device)
+            embed = inner_model.embed_tokens.to(target_dev)
             rotary = getattr(inner_model, "rotary_emb", None)
             if rotary is not None:
-                rotary.to(device)
+                rotary.to(target_dev)
             with torch.no_grad():
                 for b_i, batch in enumerate(calibration_batches):
-                    b_dev = batch.to(device)
-                    m_dev = calibration_masks[b_i].to(device) if calibration_masks is not None else None
+                    b_dev = batch.to(target_dev)
+                    m_dev = calibration_masks[b_i].to(target_dev) if calibration_masks is not None else None
                     h = embed(b_dev)
-                    pos_ids = torch.arange(h.shape[1], device=device).unsqueeze(0)
+                    pos_ids = torch.arange(h.shape[1], device=target_dev).unsqueeze(0)
                     pos_emb = rotary(h, pos_ids) if rotary is not None else None
                     masks = _build_streaming_causal_masks(hf_cfg, h, pos_ids, attention_mask=m_dev)
                     calib_h.append(h)
                     pos_ids_list.append(pos_ids)
                     pos_embs_list.append(pos_emb)
                     causal_masks_list.append(masks)
+            mark_step_if_xla(target_dev)
             embed.to("cpu")
             if rotary is not None:
                 rotary.to("cpu")
@@ -907,10 +1040,10 @@ def stream_convert_hf_checkpoint(
         for l_idx in range(num_layers):
             t_layer = time.perf_counter()
             prefix = f"model.layers.{l_idx}."
-            layer_tensors = source.load_prefix_tensors(prefix, device=device)
+            layer_tensors = source.load_prefix_tensors(prefix, device=target_dev)
             if not layer_tensors:
                 prefix = f"layers.{l_idx}."
-                layer_tensors = source.load_prefix_tensors(prefix, device=device)
+                layer_tensors = source.load_prefix_tensors(prefix, device=target_dev)
 
             stripped = {k[len(prefix) :]: v for k, v in layer_tensors.items()}
             _reconcile_unfused_expert_keys(layers[l_idx], stripped)
@@ -946,6 +1079,7 @@ def stream_convert_hf_checkpoint(
                             layer_kwargs["position_embeddings"] = pos_embs_list[b_i]
                         out_h = layers[l_idx](calib_h[b_i], **layer_kwargs)
                         calib_h[b_i] = out_h[0] if isinstance(out_h, tuple) else out_h
+                mark_step_if_xla(target_dev)
                 if layer_profiler is not None:
                     layer_profiler.clear()
 
@@ -960,8 +1094,7 @@ def stream_convert_hf_checkpoint(
 
             layers[l_idx].to("cpu")
             source.release_stage(l_idx + 1)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            empty_device_cache(target_dev)
 
             if verbose:
                 dt = time.perf_counter() - t_layer
@@ -975,8 +1108,8 @@ def stream_convert_hf_checkpoint(
             norm_mod = getattr(inner_model, "norm", None)
             lm_head = model.lm_head
             if norm_mod is not None:
-                norm_mod.to(device)
-            lm_head.to(device)
+                norm_mod.to(target_dev)
+            lm_head.to(target_dev)
             all_ids: List[torch.Tensor] = []
             all_masks: List[torch.Tensor] = []
             all_vals: List[torch.Tensor] = []
@@ -986,14 +1119,16 @@ def stream_convert_hf_checkpoint(
             with torch.no_grad():
                 for b_i, (ids, h) in enumerate(zip(calibration_batches, calib_h)):
                     mask = (
-                        calibration_masks[b_i].to(device)
+                        calibration_masks[b_i].to(target_dev)
                         if calibration_masks is not None
-                        else torch.ones_like(ids, dtype=torch.long, device=device)
+                        else torch.ones_like(ids, dtype=torch.long, device=target_dev)
                     )
                     h_norm = norm_mod(h) if norm_mod is not None else h
                     logits = lm_head(h_norm)
                     k = min(int(teacher_topk), logits.shape[-1])
                     vals, idx = torch.topk(logits, k=k, dim=-1)
+                    loss_t = None
+                    shift_toks_t = None
                     if ids.shape[1] > 1:
                         shift_logits = logits[:, :-1, :].float()
                         shift_mask = mask[:, 1:].bool()
@@ -1002,14 +1137,17 @@ def stream_convert_hf_checkpoint(
                             ids[:, 1:].long().to(logits.device),
                             torch.full_like(ids[:, 1:].long().to(logits.device), -100),
                         )
-                        loss = F.cross_entropy(
+                        loss_t = F.cross_entropy(
                             shift_logits.reshape(-1, shift_logits.shape[-1]),
                             shift_labels.reshape(-1),
                             ignore_index=-100,
                             reduction="sum",
                         )
-                        total_nll += float(loss.item())
-                        total_tokens += int(shift_mask.sum().item())
+                        shift_toks_t = shift_mask.sum()
+                    mark_step_if_xla(target_dev)
+                    if loss_t is not None and shift_toks_t is not None:
+                        total_nll += float(loss_t.item())
+                        total_tokens += int(shift_toks_t.item())
                     all_ids.append(ids.cpu())
                     all_masks.append(mask.cpu())
                     all_vals.append(vals.half().cpu())

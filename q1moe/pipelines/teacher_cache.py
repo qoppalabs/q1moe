@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from q1moe.device import mark_step_if_xla, resolve_device
+
 
 class TeacherDistillationCache:
     """Stores calibration input_ids, attention_masks, top-M teacher logits, and baseline PPL."""
@@ -48,7 +50,7 @@ class TeacherDistillationCache:
         """Run a no-grad forward pass on teacher_model and cache sparse top-K logits."""
         was_training = teacher_model.training
         teacher_model.eval()
-        target_dev = torch.device(device) if device is not None else next(teacher_model.parameters()).device
+        target_dev = resolve_device(device) if device is not None else next(teacher_model.parameters()).device
 
         all_ids: List[torch.Tensor] = []
         all_masks: List[torch.Tensor] = []
@@ -70,6 +72,8 @@ class TeacherDistillationCache:
                 k = min(int(topk), logits.shape[-1])
                 vals, idx = torch.topk(logits, k=k, dim=-1)
 
+                loss_t = None
+                shift_toks_t = None
                 if ids.shape[1] > 1:
                     shift_logits = logits[:, :-1, :].float()
                     shift_mask = mask[:, 1:].bool()
@@ -78,14 +82,18 @@ class TeacherDistillationCache:
                         ids[:, 1:].long(),
                         torch.full_like(ids[:, 1:].long(), -100),
                     )
-                    loss = F.cross_entropy(
+                    loss_t = F.cross_entropy(
                         shift_logits.reshape(-1, shift_logits.shape[-1]),
                         shift_labels.reshape(-1),
                         ignore_index=-100,
                         reduction="sum",
                     )
-                    total_nll += float(loss.item())
-                    total_tokens += int(shift_mask.sum().item())
+                    shift_toks_t = shift_mask.sum()
+
+                mark_step_if_xla(target_dev)
+                if loss_t is not None and shift_toks_t is not None:
+                    total_nll += float(loss_t.item())
+                    total_tokens += int(shift_toks_t.item())
 
                 all_ids.append(ids.cpu())
                 all_masks.append(mask.cpu())

@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from q1moe.config import Q1MoEConfig
+from q1moe.device import is_xla_device, optimizer_step
 from q1moe.losses.moe_losses import (
     compute_sparse_kd_loss,
     compute_tc_moe_load_balance_loss,
@@ -111,7 +112,12 @@ class RetroTrainer:
             else self.cfg.tc_moe.target_skip_ratio
         )
 
-        if rt_cfg.gradient_checkpointing and hasattr(self.model, "gradient_checkpointing_enable"):
+        device = next(self.model.parameters()).device
+        if (
+            rt_cfg.gradient_checkpointing
+            and not is_xla_device(device)
+            and hasattr(self.model, "gradient_checkpointing_enable")
+        ):
             self.model.gradient_checkpointing_enable()
 
         param_groups = self._configure_trainable_params(rt_cfg.mode, active_scale_layers)
@@ -120,8 +126,6 @@ class RetroTrainer:
 
         optimizer = torch.optim.AdamW(param_groups, weight_decay=rt_cfg.weight_decay)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(total_steps, 1))
-
-        device = next(self.model.parameters()).device
         blocks = self._collect_moe_blocks()
         num_ffn = blocks[0].gate.num_ffn_experts if blocks else 1
         tc_enabled = blocks[0].gate.tc_enabled if blocks else self.cfg.tc_moe.enabled
@@ -196,7 +200,7 @@ class RetroTrainer:
             torch.nn.utils.clip_grad_norm_(
                 [p for g in param_groups for p in g["params"]], max_norm=1.0
             )
-            optimizer.step()
+            optimizer_step(optimizer, device)
             scheduler.step()
 
             loss_val = float(total_loss.item())

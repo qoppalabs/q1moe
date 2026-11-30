@@ -174,6 +174,7 @@ class Q1MoESparseBlock(nn.Module):
         merge_opposite_signs: bool = True,
         return_tuple: bool = False,
         odp_threshold: float = 0.0,
+        static_dispatch: bool = False,
     ) -> None:
         super().__init__()
         self.layer_idx = int(layer_idx)
@@ -187,6 +188,7 @@ class Q1MoESparseBlock(nn.Module):
         self.merge_opposite_signs = bool(merge_opposite_signs)
         self.return_tuple = bool(return_tuple)
         self.odp_threshold = float(odp_threshold)
+        self.static_dispatch = bool(static_dispatch)
 
         # Runtime tracker reference attached by converter
         self._runtime_tracker = None
@@ -194,6 +196,40 @@ class Q1MoESparseBlock(nn.Module):
         self.last_router_output: Optional[RouterOutput] = None
         self.last_ffn_expert_calls: int = 0
         self.last_zero_slots_skipped: int = 0
+
+    def _forward_static(
+        self,
+        x_flat: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_w: torch.Tensor,
+    ) -> torch.Tensor:
+        """Static-shape masked dispatch for XLA/TPU (avoids nonzero/unique HLO recompilations)."""
+        num_ffn = self.gate.num_ffn_experts
+        offset_zero = self.gate.offset_zero
+
+        one_hot = F.one_hot(topk_idx.long(), num_classes=self.gate.total_choices).to(x_flat.dtype)
+        choice_weights = (one_hot * topk_w.unsqueeze(-1)).sum(dim=1)  # [T, C]
+
+        out = torch.zeros_like(x_flat)
+        if self.gate.num_zero_experts > 0:
+            for z_i, z_type in enumerate(self.zero_expert_types):
+                if z_type == "zero":
+                    continue
+                choice_id = offset_zero + z_i
+                z_out = self.zero_experts[z_i](x_flat).to(out.dtype)
+                out = out + choice_weights[:, choice_id : choice_id + 1] * z_out
+        self.last_zero_slots_skipped = 0
+
+        if self.gate.tc_enabled:
+            eff_ffn_weights = choice_weights[:, :num_ffn] - choice_weights[:, num_ffn : 2 * num_ffn]
+        else:
+            eff_ffn_weights = choice_weights[:, :num_ffn]
+
+        for e_id in range(num_ffn):
+            exp_out = self.experts[e_id](x_flat).to(out.dtype)
+            out = out + eff_ffn_weights[:, e_id : e_id + 1] * exp_out
+        self.last_ffn_expert_calls = num_ffn
+        return out
 
     def forward(self, hidden_states: torch.Tensor) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         orig_shape = hidden_states.shape
@@ -216,75 +252,78 @@ class Q1MoESparseBlock(nn.Module):
         if self._runtime_tracker is not None:
             self._runtime_tracker.record(self.layer_idx, router_out, detach_prev=not self.training)
 
-        num_tokens = x_flat.shape[0]
-        num_ffn = self.gate.num_ffn_experts
-        offset_zero = self.gate.offset_zero
-
-        out = torch.zeros_like(x_flat)
         topk_idx = router_out.topk_indices  # [T, K]
         topk_w = router_out.topk_probs.to(x_flat.dtype)  # [T, K]
 
-        # 1. Dispatch Zero-Computation Experts (Zero = 0 ops, Copy = identity, Constant = affine)
-        skipped_zero = 0
-        if self.gate.num_zero_experts > 0:
-            for z_i, z_type in enumerate(self.zero_expert_types):
-                choice_id = offset_zero + z_i
-                mask = topk_idx == choice_id
-                if not mask.any():
-                    continue
-                if z_type == "zero":
-                    skipped_zero += int(mask.sum().item())
-                    continue
-                tok_ids, slot_ids = torch.where(mask)
-                w_sel = topk_w[tok_ids, slot_ids].unsqueeze(-1)
-                z_out = self.zero_experts[z_i](x_flat[tok_ids])
-                out.index_add_(0, tok_ids, w_sel * z_out)
-        self.last_zero_slots_skipped = skipped_zero
-
-        # 2. Dispatch FFN Experts with TC-MoE {-1, 0, +1} algebraic opposite-sign merging
-        ffn_calls = 0
-        pos_mask = topk_idx < num_ffn
-        if self.gate.tc_enabled:
-            neg_mask = (topk_idx >= num_ffn) & (topk_idx < 2 * num_ffn)
+        if self.static_dispatch or x_flat.device.type == "xla":
+            out = self._forward_static(x_flat, topk_idx, topk_w)
         else:
-            neg_mask = torch.zeros_like(pos_mask)
+            num_ffn = self.gate.num_ffn_experts
+            offset_zero = self.gate.offset_zero
 
-        # Build per-physical-expert token weights to avoid running expert e twice if both +e & -e active
-        if self.gate.tc_enabled and self.merge_opposite_signs:
-            phys_idx = torch.where(neg_mask, topk_idx - num_ffn, topk_idx)
-            signed_w = torch.where(neg_mask, -topk_w, topk_w)
-            active_ffn_mask = pos_mask | neg_mask
-            if active_ffn_mask.any():
-                # Identify unique active physical experts
-                active_experts = torch.unique(phys_idx[active_ffn_mask]).tolist()
-                for e_id in active_experts:
-                    e_mask = active_ffn_mask & (phys_idx == e_id)
-                    # Sum weights per token across slots in case both +e and -e hit the same token
-                    tok_weights = torch.where(e_mask, signed_w, torch.zeros_like(signed_w)).sum(dim=-1)
-                    active_toks = torch.nonzero(e_mask.any(dim=-1), as_tuple=False).squeeze(-1)
-                    if active_toks.numel() == 0:
+            out = torch.zeros_like(x_flat)
+
+            # 1. Dispatch Zero-Computation Experts (Zero = 0 ops, Copy = identity, Constant = affine)
+            skipped_zero = 0
+            if self.gate.num_zero_experts > 0:
+                for z_i, z_type in enumerate(self.zero_expert_types):
+                    choice_id = offset_zero + z_i
+                    mask = topk_idx == choice_id
+                    if not mask.any():
                         continue
-                    ffn_calls += 1
-                    exp_out = self.experts[e_id](x_flat[active_toks]).to(out.dtype)
-                    out.index_add_(0, active_toks, tok_weights[active_toks].unsqueeze(-1) * exp_out)
-        else:
-            if pos_mask.any():
-                active_experts = torch.unique(topk_idx[pos_mask]).tolist()
-                for e_id in active_experts:
-                    tok_ids, slot_ids = torch.where(topk_idx == e_id)
-                    ffn_calls += 1
-                    exp_out = self.experts[e_id](x_flat[tok_ids]).to(out.dtype)
-                    out.index_add_(0, tok_ids, topk_w[tok_ids, slot_ids].unsqueeze(-1) * exp_out)
-            if self.gate.tc_enabled and neg_mask.any():
-                active_neg = torch.unique(topk_idx[neg_mask]).tolist()
-                for choice_id in active_neg:
-                    e_id = choice_id - num_ffn
-                    tok_ids, slot_ids = torch.where(topk_idx == choice_id)
-                    ffn_calls += 1
-                    exp_out = self.experts[e_id](x_flat[tok_ids]).to(out.dtype)
-                    out.index_add_(0, tok_ids, (-topk_w[tok_ids, slot_ids]).unsqueeze(-1) * exp_out)
+                    if z_type == "zero":
+                        skipped_zero += int(mask.sum().item())
+                        continue
+                    tok_ids, slot_ids = torch.where(mask)
+                    w_sel = topk_w[tok_ids, slot_ids].unsqueeze(-1)
+                    z_out = self.zero_experts[z_i](x_flat[tok_ids])
+                    out.index_add_(0, tok_ids, w_sel * z_out)
+            self.last_zero_slots_skipped = skipped_zero
 
-        self.last_ffn_expert_calls = ffn_calls
+            # 2. Dispatch FFN Experts with TC-MoE {-1, 0, +1} algebraic opposite-sign merging
+            ffn_calls = 0
+            pos_mask = topk_idx < num_ffn
+            if self.gate.tc_enabled:
+                neg_mask = (topk_idx >= num_ffn) & (topk_idx < 2 * num_ffn)
+            else:
+                neg_mask = torch.zeros_like(pos_mask)
+
+            # Build per-physical-expert token weights to avoid running expert e twice if both +e & -e active
+            if self.gate.tc_enabled and self.merge_opposite_signs:
+                phys_idx = torch.where(neg_mask, topk_idx - num_ffn, topk_idx)
+                signed_w = torch.where(neg_mask, -topk_w, topk_w)
+                active_ffn_mask = pos_mask | neg_mask
+                if active_ffn_mask.any():
+                    # Identify unique active physical experts
+                    active_experts = torch.unique(phys_idx[active_ffn_mask]).tolist()
+                    for e_id in active_experts:
+                        e_mask = active_ffn_mask & (phys_idx == e_id)
+                        # Sum weights per token across slots in case both +e and -e hit the same token
+                        tok_weights = torch.where(e_mask, signed_w, torch.zeros_like(signed_w)).sum(dim=-1)
+                        active_toks = torch.nonzero(e_mask.any(dim=-1), as_tuple=False).squeeze(-1)
+                        if active_toks.numel() == 0:
+                            continue
+                        ffn_calls += 1
+                        exp_out = self.experts[e_id](x_flat[active_toks]).to(out.dtype)
+                        out.index_add_(0, active_toks, tok_weights[active_toks].unsqueeze(-1) * exp_out)
+            else:
+                if pos_mask.any():
+                    active_experts = torch.unique(topk_idx[pos_mask]).tolist()
+                    for e_id in active_experts:
+                        tok_ids, slot_ids = torch.where(topk_idx == e_id)
+                        ffn_calls += 1
+                        exp_out = self.experts[e_id](x_flat[tok_ids]).to(out.dtype)
+                        out.index_add_(0, tok_ids, topk_w[tok_ids, slot_ids].unsqueeze(-1) * exp_out)
+                if self.gate.tc_enabled and neg_mask.any():
+                    active_neg = torch.unique(topk_idx[neg_mask]).tolist()
+                    for choice_id in active_neg:
+                        e_id = choice_id - num_ffn
+                        tok_ids, slot_ids = torch.where(topk_idx == choice_id)
+                        ffn_calls += 1
+                        exp_out = self.experts[e_id](x_flat[tok_ids]).to(out.dtype)
+                        out.index_add_(0, tok_ids, (-topk_w[tok_ids, slot_ids]).unsqueeze(-1) * exp_out)
+
+            self.last_ffn_expert_calls = ffn_calls
 
         # 3. Optional Shared Expert (e.g., Qwen1.5-MoE)
         if self.shared_expert is not None:

@@ -13,9 +13,31 @@
 | **Model-Agnostic Converter & Zero-OOM Streamer** | `Qwen1.5-MoE-A2.7B`, `Mixtral`, etc. | [`q1moe/models/inspector.py`](q1moe/models/inspector.py), [`q1moe/models/converter.py`](q1moe/models/converter.py) — Supports both `nn.ModuleList` experts and fused 3D `gate_up_proj`/`down_proj` layouts, plus layer-by-layer `.safetensors` streaming conversion. |
 | **Retro-Training & Auto-Feedback Pipelines** | Closed-loop accuracy + speed | [`q1moe/pipelines/teacher_cache.py`](q1moe/pipelines/teacher_cache.py), [`q1moe/pipelines/retro_trainer.py`](q1moe/pipelines/retro_trainer.py), [`q1moe/pipelines/auto_feedback.py`](q1moe/pipelines/auto_feedback.py) — Sparse top-128 teacher distillation cache, Mode-1 (scales + router) & Mode-2 (full STE) QAT, and closed-loop Pareto controller. |
 | **`llama.cpp` Kernels & GGUF v3** | C++ / GGML runtime | [`cpp/q1moe_ggml.h`](cpp/q1moe_ggml.h), [`cpp/q1moe_ggml.cpp`](cpp/q1moe_ggml.cpp), [`q1moe/export/gguf_writer.py`](q1moe/export/gguf_writer.py), [`scripts/integrate_llama_cpp.py`](scripts/integrate_llama_cpp.py) — Native `block_tq1_g128` (`GGML_TYPE_TQ1_G128 = 41`), FWHT-128, OpenMP GEMV, and `q1moe_moe_forward_f32` skipping zero-compute slots. |
-| **Colab Viability Prototype** | End-to-end GPU runbook | [`notebooks/q1moe_colab_prototype.ipynb`](notebooks/q1moe_colab_prototype.ipynb) |
+| **Colab Viability Prototype** | End-to-end GPU / TPU runbook | [`notebooks/q1moe_colab_prototype.ipynb`](notebooks/q1moe_colab_prototype.ipynb) |
+| **TPU (`torch_xla`) & Telemetry** | Static-shape XLA dispatch + Expert Taxa | [`q1moe/device.py`](q1moe/device.py), [`q1moe/models/tc_router.py`](q1moe/models/tc_router.py) — Auto-detects CUDA GPUs and Google Colab TPUs (`--device tpu`/`auto`), avoids XLA dynamic-shape recompiles via masked static dispatch, and reports expert/model compression taxa. |
 
-## Quickstart (NixOS / Linux)
+## Compression Size & Expert Taxa (`Qwen/Qwen1.5-MoE-A2.7B-Chat`)
+
+| Metric | Original (BF16 / FP16) | Q1MoE (`quantize_shared_experts=False`) | Q1MoE (`quantize_shared_experts=True`) |
+| --- | --- | --- | --- |
+| **Routed Experts (60 × 24 layers, `12.46B` params)** | `23.20 GiB` (`24.91 GB`) | **`2.54 GiB`** (`1.75 bpw`) | **`2.54 GiB`** (`1.75 bpw`) |
+| **Routed Expert Compression Taxa** | — | **`89.06%` (`9.14x`)** | **`89.06%` (`9.14x`)** |
+| **All Experts (Routed + Shared `13.28B` params)** | `24.75 GiB` | `4.08 GiB` (**`83.49%` / `6.06x`**) | `2.71 GiB` (**`89.06%` / `9.14x`**) |
+| **Total Model / Exported GGUF Size** | `26.67 GiB` (`28.63 GB`) | **`~6.01 GiB`** (**`77.47%` / `4.44x`**) | **`4.64 GiB`** (**`82.60%` / `5.75x`**) |
+
+## Quickstart (GPU / TPU / NixOS)
+
+```bash
+# Auto-detect CUDA GPU or Colab TPU (torch_xla)
+python3 -m q1moe.cli run-all \
+  --model Qwen/Qwen1.5-MoE-A2.7B-Chat \
+  --out checkpoints/qwen15_run \
+  --gguf checkpoints/qwen15-moe-a2.7b-q1moe-tq1_g128.gguf \
+  --device auto
+
+# Explicit Colab TPU execution
+python3 -m q1moe.cli run-all --device tpu --out checkpoints/qwen15_tpu --gguf checkpoints/qwen15-tpu.gguf
+```
 
 ```bash
 # Enter reproducible environment with PyTorch, Transformers, SciPy, CMake, GCC

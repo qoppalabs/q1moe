@@ -161,3 +161,32 @@ def test_shard_source_eviction_order(tmp_path):
     src.release_stage(2, force_evict=True)
     assert not (shard_dir / "s2.safetensors").exists()
     assert src.evicted_shards == ["s0.safetensors", "s1.safetensors", "s2.safetensors"]
+
+
+def test_expert_compression_taxa_and_tpu_device_helpers():
+    from q1moe.device import is_xla_device, resolve_device, safetensors_open_device
+    from q1moe.models.converter import format_compression_summary
+
+    assert is_xla_device("tpu")
+    assert is_xla_device("xla:0")
+    assert not is_xla_device("cuda")
+    assert safetensors_open_device("tpu") == "cpu"
+    assert safetensors_open_device("xla:0") == "cpu"
+    assert safetensors_open_device("cuda:0") == "cuda:0"
+    assert resolve_device("cpu").type == "cpu"
+
+    qcfg = Q1MoEConfig()
+    qwen = _make_mini_qwen2_moe()
+    _conv, report = convert_moe_model(qwen, qcfg)
+
+    # Routed experts use 1.75 bpw TQ1_G128 vs 16 bpw FP16 => 89.0625% reduction (9.1429x)
+    assert abs(report["routed_experts_bpw"] - 1.75) < 1e-4
+    assert abs(report["routed_experts_compression_pct"] - 89.0625) < 1e-2
+    assert abs(report["routed_experts_compression_ratio"] - (16.0 / 1.75)) < 1e-2
+    assert report["total_compression_pct"] > 0.0
+    assert report["all_experts_compression_pct"] > 0.0
+
+    summary_txt = format_compression_summary(report, gguf_bytes=int(report["q1moe_storage_gb"] * (1024**3)))
+    assert "Expert Taxa:" in summary_txt
+    assert "89.06%" in summary_txt
+    assert "Exported GGUF Size" in summary_txt

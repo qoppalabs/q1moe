@@ -260,16 +260,23 @@ def online_dynamic_pruning(
 
     if token_entropy is not None and protect_top_fraction > 0.0 and token_entropy.numel() > 1:
         q = max(0.0, min(1.0, 1.0 - protect_top_fraction))
-        thresh = torch.quantile(token_entropy.detach().float(), q)
+        if token_entropy.device.type == "xla":
+            flat_ent = torch.sort(token_entropy.detach().float().reshape(-1))[0]
+            k_idx = max(0, min(flat_ent.numel() - 1, int(round(q * (flat_ent.numel() - 1)))))
+            thresh = flat_ent[k_idx]
+        else:
+            thresh = torch.quantile(token_entropy.detach().float(), q)
         protected = token_entropy >= thresh
         prune_mask = prune_mask & (~protected.unsqueeze(-1))
 
-    if not prune_mask.any():
+    if prune_mask.device.type != "xla" and not prune_mask.any():
         return topk_weights, topk_indices
 
     orig_sum = topk_weights.sum(dim=-1, keepdim=True)
     new_indices = torch.where(prune_mask, torch.full_like(topk_indices, zero_expert_idx), topk_indices)
     new_weights = torch.where(prune_mask, torch.zeros_like(topk_weights), topk_weights)
     denom = new_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-    new_weights = new_weights * (orig_sum / denom)
+    scaled_weights = new_weights * (orig_sum / denom)
+    has_pruned = prune_mask.any(dim=-1, keepdim=True)
+    new_weights = torch.where(has_pruned, scaled_weights, topk_weights)
     return new_weights, new_indices
