@@ -25,6 +25,18 @@
 | **All Experts (Routed + Shared `13.28B` params)** | `24.75 GiB` | `4.08 GiB` (**`83.49%` / `6.06x`**) | `2.71 GiB` (**`89.06%` / `9.14x`**) |
 | **Total Model / Exported GGUF Size** | `26.67 GiB` (`28.63 GB`) | **`~6.01 GiB`** (**`77.47%` / `4.44x`**) | **`4.64 GiB`** (**`82.60%` / `5.75x`**) |
 
+## Run a `.gguf` directly (no build, no llama.cpp)
+
+```bash
+pip install git+https://github.com/qoppalabs/q1moe          # torch + transformers only
+q1moe chat  --gguf model.gguf --prompt "Explain photosynthesis in 3 bullets."   # one-shot
+q1moe chat  --gguf model.gguf                                                   # interactive
+q1moe serve --gguf model.gguf --port 8000                                       # OpenAI-compatible API
+```
+
+Needs ~6 GiB RAM/VRAM (`--device cuda` if you have a GPU, CPU is slow). Only the tokenizer and `config.json`
+of the base model are downloaded from Hugging Face; use `--hf-model <dir>` for offline use.
+
 ## Quickstart (GPU / TPU / NixOS)
 
 ```bash

@@ -1,0 +1,186 @@
+"""Load a q1moe_native GGUF file straight into a runnable PyTorch model (no llama.cpp build)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple, Union
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from q1moe.config import Q1MoEConfig
+from q1moe.export.gguf_writer import GGML_TYPE_TQ1_G128, GGUFReader
+from q1moe.models.converter import (
+    Q1MoERuntimeTracker,
+    _attach_tracker_reset_hook,
+    _build_empty_moe_layer_shell,
+)
+from q1moe.models.inspector import find_decoder_layers, inspect_moe_model
+
+_TQ1_BYTES = 28
+
+
+def _f(arr: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
+    return torch.from_numpy(np.array(arr, copy=True)).to(dtype)
+
+
+def _tq1_into(
+    sd: Dict[str, torch.Tensor],
+    prefix: str,
+    blocks: np.ndarray,
+) -> None:
+    """blocks: uint8 [num_groups, 28] = fp16 scale (2B) + 26 packed bytes."""
+    scales = blocks[:, :2].copy().view(np.float16).reshape(-1, 1)
+    sd[f"{prefix}.scales"] = torch.from_numpy(scales.astype(np.float32))
+    sd[f"{prefix}.packed_trits"] = torch.from_numpy(np.ascontiguousarray(blocks[:, 2:]))
+
+
+def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
+    """Rebuild the Q1MoEConfig from GGUF metadata + tensor types."""
+    md = reader.metadata
+    cfg = Q1MoEConfig()
+    cfg.base_model_id = str(md.get("general.name", cfg.base_model_id))
+    hb = int(md.get("q1moe.hadamard_block_size", 128))
+    cfg.ternary.group_size = 128
+    cfg.ternary.hadamard_rotation = hb > 1
+    cfg.ternary.seed = int(md.get("q1moe.hadamard_seed", cfg.ternary.seed))
+    types = list(md.get("q1moe.zero_expert_types", []))
+    cfg.moe_pp.num_zero_experts = types.count("zero")
+    cfg.moe_pp.num_copy_experts = types.count("copy")
+    cfg.moe_pp.num_constant_experts = types.count("constant")
+    cfg.moe_pp.gating_residuals = bool(md.get("q1moe.gating_residuals", True))
+    cfg.tc_moe.enabled = bool(md.get("q1moe.tc_moe_enabled", True))
+    shexp = reader.tensors.get("blk.0.ffn_gate_shexp.weight")
+    cfg.ternary.quantize_shared_experts = bool(shexp is not None and shexp.ggml_type == GGML_TYPE_TQ1_G128)
+    return cfg
+
+
+def load_q1moe_gguf(
+    gguf_path: Union[str, Path],
+    device: Union[str, torch.device] = "cpu",
+    hf_config: Optional[Any] = None,
+    dtype: Optional[torch.dtype] = None,
+) -> Tuple[nn.Module, Q1MoEConfig]:
+    """Reconstruct a runnable Q1MoE model from a q1moe_native GGUF.
+
+    hf_config: a transformers config, a model id, or a local dir. Defaults to the base
+    model id stored in the GGUF (only config.json is fetched, ~1 KB).
+    """
+    from accelerate import init_empty_weights
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    from q1moe.device import resolve_device
+
+    reader = GGUFReader(gguf_path)
+    try:
+        if reader.metadata.get("q1moe.export_mode") != "q1moe_native":
+            raise ValueError(
+                "This GGUF is not a q1moe_native export "
+                f"(export_mode={reader.metadata.get('q1moe.export_mode')!r}); "
+                "stock_compat files run in stock llama.cpp / Ollama instead."
+            )
+        cfg = config_from_gguf(reader)
+        target_dev = resolve_device(device)
+        if dtype is None:
+            dtype = torch.float16 if target_dev.type == "cuda" else torch.bfloat16
+
+        if hf_config is None or isinstance(hf_config, (str, Path)):
+            hf_cfg = AutoConfig.from_pretrained(str(hf_config) if hf_config else cfg.base_model_id)
+        else:
+            hf_cfg = hf_config
+
+        with init_empty_weights():
+            model = AutoModelForCausalLM.from_config(hf_cfg)
+
+        specs = inspect_moe_model(model)
+        tracker = Q1MoERuntimeTracker()
+        for spec in specs:
+            block = _build_empty_moe_layer_shell(spec, cfg)
+            block._runtime_tracker = tracker
+            setattr(spec.layer_module, spec.moe_attr_name, block)
+
+        t = reader.tensors
+        sd: Dict[str, torch.Tensor] = {}
+        sd["model.embed_tokens.weight"] = _f(reader.read_tensor("token_embd.weight"), dtype)
+        sd["model.norm.weight"] = _f(reader.read_tensor("output_norm.weight"), dtype)
+        sd["lm_head.weight"] = (
+            _f(reader.read_tensor("output.weight"), dtype)
+            if "output.weight" in t
+            else sd["model.embed_tokens.weight"]
+        )
+
+        layers = find_decoder_layers(model)
+        for l_idx in range(len(layers)):
+            lp = f"model.layers.{l_idx}"
+            bp = f"blk.{l_idx}"
+            for hf_n, g_n in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
+                if f"{bp}.{g_n}.weight" in t:
+                    sd[f"{lp}.self_attn.{hf_n}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
+                if f"{bp}.{g_n}.bias" in t:
+                    sd[f"{lp}.self_attn.{hf_n}.bias"] = _f(reader.read_tensor(f"{bp}.{g_n}.bias"), dtype)
+            for hf_n, g_n in (("input_layernorm", "attn_norm"), ("post_attention_layernorm", "ffn_norm")):
+                sd[f"{lp}.{hf_n}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
+
+            mp = f"{lp}.mlp"
+            sd[f"{mp}.gate.weight"] = _f(reader.read_tensor(f"{bp}.ffn_gate_inp.weight"), torch.float32)
+            sd[f"{mp}.gate.bias"] = _f(reader.read_tensor(f"{bp}.ffn_gate_inp.bias"), torch.float32)
+            if f"{bp}.q1moe_gate_res.weight" in t:
+                sd[f"{mp}.gate.gate_res_proj.weight"] = _f(reader.read_tensor(f"{bp}.q1moe_gate_res.weight"), torch.float32)
+                sd[f"{mp}.gate.gate_res_beta"] = _f(reader.read_tensor(f"{bp}.q1moe_gate_res.beta"), torch.float32)
+
+            n_exp = int(reader.tensor_shape(f"{bp}.ffn_gate_exps.weight")[0])
+            for proj, g_n in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
+                blocks = reader.read_tensor(f"{bp}.{g_n}.weight").reshape(n_exp, -1, _TQ1_BYTES)
+                for e in range(n_exp):
+                    _tq1_into(sd, f"{mp}.experts.{e}.{proj}", blocks[e])
+
+            if f"{bp}.q1moe_const_proj.weight" in t:
+                cw = reader.read_tensor(f"{bp}.q1moe_const_proj.weight")
+                cb = reader.read_tensor(f"{bp}.q1moe_const_proj.bias")
+                cv = reader.read_tensor(f"{bp}.q1moe_const_vec.weight")
+                z_types = list(reader.metadata.get("q1moe.zero_expert_types", []))
+                const_ids = [i for i, z in enumerate(z_types) if z == "constant"]
+                for k, z_i in enumerate(const_ids):
+                    sd[f"{mp}.zero_experts.{z_i}.proj.weight"] = _f(cw[k], torch.float32)
+                    sd[f"{mp}.zero_experts.{z_i}.proj.bias"] = _f(cb[k], torch.float32)
+                    sd[f"{mp}.zero_experts.{z_i}.const_vec"] = _f(cv[k], torch.float32)
+
+            if f"{bp}.ffn_gate_shexp.weight" in t:
+                for proj, g_n in (("gate_proj", "ffn_gate_shexp"), ("up_proj", "ffn_up_shexp"), ("down_proj", "ffn_down_shexp")):
+                    meta = t[f"{bp}.{g_n}.weight"]
+                    if meta.ggml_type == GGML_TYPE_TQ1_G128:
+                        _tq1_into(sd, f"{mp}.shared_expert.{proj}", reader.read_tensor(f"{bp}.{g_n}.weight"))
+                    else:
+                        sd[f"{mp}.shared_expert.{proj}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
+            if f"{bp}.ffn_gate_inp_shexp.weight" in t:
+                sd[f"{mp}.shared_expert_gate.weight"] = _f(
+                    reader.read_tensor(f"{bp}.ffn_gate_inp_shexp.weight"), torch.float32
+                )
+
+        res = model.load_state_dict(sd, strict=False, assign=True)
+        del sd
+        # Signs / constant-expert defaults are regenerated deterministically (seed + layer tag).
+        bad_missing = [k for k in res.missing_keys if not k.endswith(".signs")]
+        if bad_missing or res.unexpected_keys:
+            raise RuntimeError(
+                f"GGUF/model mismatch. missing={bad_missing[:8]} unexpected={list(res.unexpected_keys)[:8]}"
+            )
+
+        for mod in model.modules():
+            for b_name, buf in list(mod.named_buffers(recurse=False)):
+                if buf is not None and getattr(buf, "is_meta", False):
+                    if b_name == "inv_freq" and hasattr(mod, "rope_init_fn"):
+                        inv_freq, _ = mod.rope_init_fn(hf_cfg, device="cpu")
+                        mod.register_buffer("inv_freq", inv_freq, persistent=False)
+                    else:
+                        mod.register_buffer(b_name, torch.zeros(buf.shape, dtype=buf.dtype), persistent=False)
+        leftover = [n for n, p in model.named_parameters() if p.is_meta]
+        if leftover:
+            raise RuntimeError(f"Parameters left uninitialised after GGUF load: {leftover[:8]}")
+
+        _attach_tracker_reset_hook(model, tracker)
+        model.eval()
+        return model.to(target_dev), cfg
+    finally:
+        reader.close()

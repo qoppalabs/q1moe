@@ -169,7 +169,12 @@ class GGUFReader:
     """Minimal GGUF v3 parser for verifying exported models."""
 
     def __init__(self, path: str | Path) -> None:
-        raw = Path(path).read_bytes()
+        import mmap
+
+        self.path = Path(path)
+        self._fh = open(self.path, "rb")
+        raw = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+        self._raw = raw
         if raw[:4] != GGUF_MAGIC:
             raise ValueError("Invalid GGUF magic header.")
         version, n_tensors, n_kv = struct.unpack_from("<IQQ", raw, 4)
@@ -193,6 +198,40 @@ class GGUFReader:
             ggml_type, offset = struct.unpack_from("<IQ", raw, pos)
             pos += 12
             self.tensors[name] = GGUFTensorMeta(name=name, dims_ggml=dims, ggml_type=int(ggml_type), offset=int(offset))
+
+        align = int(self.metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+        self.data_start = pos + ((align - (pos % align)) % align)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        except BufferError:
+            pass  # numpy views still alive; the mmap is released when they are garbage-collected
+        self._fh.close()
+
+    def tensor_shape(self, name: str) -> Tuple[int, ...]:
+        """PyTorch-order shape (reverse of stored ggml dims)."""
+        return tuple(int(d) for d in reversed(self.tensors[name].dims_ggml))
+
+    def read_tensor(self, name: str) -> np.ndarray:
+        """Return tensor data (memory-mapped, zero-copy).
+
+        F32/F16 -> float arrays in PyTorch shape; TQ1_G128 -> uint8 [..., groups, 28] with
+        leading dims = shape[:-2] experts (if 3D) and groups = out * in / 128.
+        """
+        meta = self.tensors[name]
+        shape = self.tensor_shape(name)
+        n = int(np.prod(shape))
+        off = self.data_start + meta.offset
+        if meta.ggml_type == GGML_TYPE_F32:
+            return np.frombuffer(self._raw, dtype=np.float32, count=n, offset=off).reshape(shape)
+        if meta.ggml_type == GGML_TYPE_F16:
+            return np.frombuffer(self._raw, dtype=np.float16, count=n, offset=off).reshape(shape)
+        if meta.ggml_type == GGML_TYPE_TQ1_G128:
+            groups = n // 128
+            flat = np.frombuffer(self._raw, dtype=np.uint8, count=groups * 28, offset=off)
+            return flat.reshape(groups, 28)
+        raise ValueError(f"Unsupported ggml type {meta.ggml_type} for tensor {name}")
 
     def _decode_val(self, raw: bytes, pos: int, vtype: int) -> Tuple[Any, int]:
         if vtype == GGUF_TYPE_UINT32:
