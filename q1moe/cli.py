@@ -304,6 +304,122 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_gguf_for_inference(args: argparse.Namespace):
+    from transformers import AutoTokenizer
+
+    from q1moe.device import resolve_device
+    from q1moe.export.gguf_loader import load_q1moe_gguf
+
+    dev = resolve_device(args.device)
+    print(f"[q1moe] Loading {args.gguf} on {dev} ...", flush=True)
+    model, cfg = load_q1moe_gguf(args.gguf, device=dev, hf_config=args.hf_model)
+    tok = AutoTokenizer.from_pretrained(args.hf_model or cfg.base_model_id)
+    return model, tok, dev
+
+
+def _chat_generate(model, tok, dev, messages, max_new_tokens, temperature, streamer=None) -> str:
+    import torch
+
+    prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = tok(prompt, return_tensors="pt").to(dev)
+    gen_kwargs = {"max_new_tokens": max_new_tokens, "do_sample": temperature > 0}
+    if temperature > 0:
+        gen_kwargs["temperature"] = temperature
+    if streamer is not None:
+        gen_kwargs["streamer"] = streamer
+    with torch.no_grad():
+        out = model.generate(**inputs, **gen_kwargs)
+    return tok.decode(out[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+
+
+def _cmd_chat(args: argparse.Namespace) -> int:
+    from transformers import TextStreamer
+
+    model, tok, dev = _load_gguf_for_inference(args)
+    streamer = TextStreamer(tok, skip_prompt=True, skip_special_tokens=True)
+    messages = []
+    if args.system:
+        messages.append({"role": "system", "content": args.system})
+
+    if args.prompt:
+        messages.append({"role": "user", "content": args.prompt})
+        _chat_generate(model, tok, dev, messages, args.max_new_tokens, args.temperature, streamer)
+        print()
+        return 0
+
+    print("[q1moe] Chat ready. Type your message (empty line or Ctrl-D to quit).", flush=True)
+    while True:
+        try:
+            user = input("\nyou> ").strip()
+        except EOFError:
+            break
+        if not user:
+            break
+        messages.append({"role": "user", "content": user})
+        print("q1moe> ", end="", flush=True)
+        reply = _chat_generate(model, tok, dev, messages, args.max_new_tokens, args.temperature, streamer)
+        messages.append({"role": "assistant", "content": reply})
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Lock
+
+    model, tok, dev = _load_gguf_for_inference(args)
+    lock = Lock()
+    model_name = Path(args.gguf).stem
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path.rstrip("/") == "/v1/models":
+                self._send(200, {"object": "list", "data": [{"id": model_name, "object": "model"}]})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):  # noqa: N802
+            if self.path.rstrip("/") != "/v1/chat/completions":
+                self._send(404, {"error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length) or b"{}")
+            with lock:
+                text = _chat_generate(
+                    model,
+                    tok,
+                    dev,
+                    req.get("messages", []),
+                    int(req.get("max_tokens", args.max_new_tokens)),
+                    float(req.get("temperature", 0.0)),
+                )
+            self._send(
+                200,
+                {
+                    "id": f"chatcmpl-{int(time.time() * 1000)}",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": model_name,
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}
+                    ],
+                },
+            )
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"[q1moe] OpenAI-compatible server on http://{args.host}:{args.port}/v1/chat/completions", flush=True)
+    server.serve_forever()
+    return 0
+
+
 def _cmd_bench(_args: argparse.Namespace) -> int:
     from q1moe.export.ctypes_bridge import ensure_cpp_built
 
@@ -373,6 +489,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench = sub.add_parser("bench", help="Run C++ TQ1_G128 + MoE++ Zero-Compute benchmark")
     p_bench.add_argument("--cpp", action="store_true")
     p_bench.set_defaults(func=_cmd_bench)
+
+    for name, fn, helptxt in (
+        ("chat", _cmd_chat, "Chat with a q1moe_native GGUF directly (no llama.cpp build needed)"),
+        ("serve", _cmd_serve, "Serve a q1moe_native GGUF as an OpenAI-compatible HTTP API"),
+    ):
+        p = sub.add_parser(name, help=helptxt)
+        p.add_argument("--gguf", required=True, help="Path to the q1moe_native .gguf")
+        p.add_argument("--device", default="auto", help="auto, cuda, or cpu")
+        p.add_argument("--hf-model", default=None, help="Config/tokenizer source (default: base model id in the GGUF)")
+        p.add_argument("--max-new-tokens", type=int, default=256)
+        if name == "chat":
+            p.add_argument("--prompt", default=None, help="One-shot prompt (omit for interactive chat)")
+            p.add_argument("--system", default=None)
+            p.add_argument("--temperature", type=float, default=0.0)
+        else:
+            p.add_argument("--host", default="127.0.0.1")
+            p.add_argument("--port", type=int, default=8000)
+        p.set_defaults(func=fn)
 
     return parser
 
