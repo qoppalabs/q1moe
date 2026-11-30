@@ -28,3 +28,13 @@ q1moe = "q1moe.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["q1moe*"]
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cu132" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
