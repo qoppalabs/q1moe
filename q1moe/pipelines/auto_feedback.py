@@ -114,28 +114,36 @@ class AutoFeedbackPipeline:
 
         t0 = time.perf_counter()
         with torch.inference_mode():
-            for ids, t_vals, t_idx in cache.iter_batches(self.cfg.retro_train.batch_size, shuffle=False):
+            for ids, mask, t_vals, t_idx in cache.iter_masked_batches(self.cfg.retro_train.batch_size, shuffle=False):
                 ids_dev = ids.to(device)
-                out = self.model(input_ids=ids_dev, use_cache=False)
+                mask_dev = mask.to(device)
+                out = self.model(input_ids=ids_dev, attention_mask=mask_dev, use_cache=False)
                 logits = out.logits
-                measured_tokens += int(ids_dev.numel())
+                measured_tokens += int(mask_dev.sum().item())
 
                 if ids_dev.shape[1] > 1:
                     shift_logits = logits[:, :-1, :].float()
-                    shift_labels = ids_dev[:, 1:].long()
+                    shift_mask = mask_dev[:, 1:].bool()
+                    shift_labels = torch.where(
+                        shift_mask,
+                        ids_dev[:, 1:].long(),
+                        torch.full_like(ids_dev[:, 1:].long(), -100),
+                    )
                     loss = F.cross_entropy(
                         shift_logits.reshape(-1, shift_logits.shape[-1]),
                         shift_labels.reshape(-1),
+                        ignore_index=-100,
                         reduction="sum",
                     )
                     total_nll += float(loss.item())
-                    total_tokens += int(shift_labels.numel())
+                    total_tokens += int(shift_mask.sum().item())
 
                 kl = compute_sparse_kd_loss(
                     logits,
                     t_vals.to(device),
                     t_idx.to(device),
                     temperature=1.0,
+                    attention_mask=mask_dev,
                 )
                 kl_sum += float(kl.item())
                 kl_batches += 1
@@ -286,8 +294,9 @@ class AutoFeedbackPipeline:
                     flush=True,
                 )
 
-            # Update Pareto-best: prefer SLA-passing states with higher skip; else lowest KL/PPL
-            if ev.sla_passed:
+            # Update Pareto-best: prefer SLA-passing states with higher skip, guarding against KL blow-ups
+            kl_safe = ev.mean_kl_div <= max(best_eval.mean_kl_div * 1.15, af_cfg.max_kl_div)
+            if ev.sla_passed and kl_safe:
                 if (not best_eval.sla_passed) or (
                     ev.mean_zero_ratio >= best_eval.mean_zero_ratio - 1e-4
                     and ev.val_ppl <= best_eval.val_ppl * 1.02

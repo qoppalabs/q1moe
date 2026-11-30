@@ -11,29 +11,28 @@ from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
-_DEFAULT_CALIB_PROMPTS = [
-    "Explain why Mixture-of-Experts models benefit from zero-computation experts during inference.",
-    "Write a concise Python function implementing a fast Walsh-Hadamard transform over blocks of 128.",
-    "Summarize the trade-off between 1.75-bit ternary quantization and dynamic token skipping.",
-    "Compare standard Top-K token routing against ternary {-1, 0, +1} expert choice routing.",
-]
+
+def _build_calibration_batches(model_id: str, batch_size: int = 2, seq_len: int = 128):
+    from q1moe.calib_data import build_chatml_calibration_batches
+
+    return build_chatml_calibration_batches(model_id, batch_size=batch_size, seq_len=seq_len)
 
 
-def _build_calibration_batches(model_id: str, seq_len: int = 128):
+def _run_unseen_sanity_check(model_id: str, model, device: str) -> str:
+    import torch
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    encoded = tokenizer(
-        _DEFAULT_CALIB_PROMPTS,
-        return_tensors="pt",
-        padding=True,
-        truncation=True,
-        max_length=seq_len,
-    )
-    ids = encoded["input_ids"]
-    return [ids[i : i + 2] for i in range(0, ids.shape[0], 2)]
+    tok = AutoTokenizer.from_pretrained(model_id)
+    msgs = [{"role": "user", "content": "Give me 3 concise bullet points explaining how photosynthesis works."}]
+    if getattr(tok, "chat_template", None):
+        prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    else:
+        prompt = "User: Give me 3 concise bullet points explaining how photosynthesis works.\nAssistant:"
+    inputs = tok(prompt, return_tensors="pt").to(device)
+    model.eval()
+    with torch.no_grad():
+        out = model.generate(**inputs, max_new_tokens=80, do_sample=False)
+    return tok.decode(out[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True).strip()
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -89,13 +88,18 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     cfg.base_model_id = args.model
     if args.streaming:
         if args.save_teacher_cache:
-            calib_batches = _build_calibration_batches(args.model, seq_len=cfg.retro_train.seq_len)
+            calib_batches, calib_masks = _build_calibration_batches(
+                args.model,
+                batch_size=cfg.retro_train.batch_size,
+                seq_len=cfg.retro_train.seq_len,
+            )
             _model, report, cache = stream_convert_hf_checkpoint(
                 args.model,
                 args.out,
                 cfg,
                 device=args.device,
                 calibration_batches=calib_batches,
+                calibration_masks=calib_masks,
                 return_teacher_cache=True,
                 evict_shards=not args.keep_shards,
             )
@@ -195,7 +199,11 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
         cache = TeacherDistillationCache.load(cache_path)
         conv_report = {"resumed_from": str(init_dir), **_model_storage_stats(model)}
     else:
-        calib_batches = _build_calibration_batches(args.model, seq_len=cfg.retro_train.seq_len)
+        calib_batches, calib_masks = _build_calibration_batches(
+            args.model,
+            batch_size=cfg.retro_train.batch_size,
+            seq_len=cfg.retro_train.seq_len,
+        )
         print(f"[q1moe] Stage 1/3: Streaming conversion + teacher cache ({args.model})...", flush=True)
         model, conv_report, cache = stream_convert_hf_checkpoint(
             args.model,
@@ -203,6 +211,7 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
             cfg,
             device=args.device,
             calibration_batches=calib_batches,
+            calibration_masks=calib_masks,
             return_teacher_cache=True,
             evict_shards=not args.keep_shards,
         )
@@ -215,12 +224,16 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
     af_report.save_json(tuned_dir / "auto_feedback_report.json")
     save_converted_q1moe_checkpoint(model, cfg, tuned_dir)
 
+    sanity_text = _run_unseen_sanity_check(args.model, model, args.device)
+    print(f"[q1moe] Unseen Sanity Output:\n{sanity_text}", flush=True)
+
     print(f"[q1moe] Stage 3/3: Exporting GGUF ({args.mode}) -> {args.gguf}...", flush=True)
     gguf_path = export_q1moe_to_gguf(model.to("cpu"), cfg, args.gguf, mode=args.mode)
 
     summary = {
         "conversion": conv_report,
         "auto_feedback": af_report.to_dict(),
+        "unseen_sanity_output": sanity_text,
         "gguf_path": str(gguf_path),
         "gguf_size_gb": gguf_path.stat().st_size / (1024**3),
     }

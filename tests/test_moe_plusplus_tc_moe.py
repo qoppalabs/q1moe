@@ -99,3 +99,36 @@ def test_tc_moe_opposite_sign_merging_and_loss_gradients():
     assert router.weight.grad[4:8].abs().sum() > 0
     assert router.weight.grad[8:].abs().sum() > 0
     assert router.gate_res_beta.grad is not None and router.gate_res_beta.grad.abs().sum() > 0
+
+
+def test_zero_shock_router_init_preserves_large_negative_logits():
+    from q1moe.quant.mcmoe_profiler import online_dynamic_pruning
+
+    torch.manual_seed(17)
+    base_w = torch.randn(60, 128) * 1.5
+    x = torch.randn(8, 128) * 2.0
+    base_logits = x @ base_w.t()  # contains strongly negative logits (< -15)
+    assert base_logits.min().item() < -10.0
+
+    moe_pp = MoEPlusPlusConfig()
+    tc = TCMoEConfig(enabled=True)
+    router = HeteroTernaryRouter(
+        hidden_size=128,
+        num_ffn_experts=60,
+        top_k=4,
+        norm_topk_prob=False,
+        layer_idx=0,
+        moe_pp_cfg=moe_pp,
+        tc_cfg=tc,
+        pretrained_gate_weight=base_w,
+    )
+    out = router(x)
+    base_topk = torch.topk(torch.softmax(base_logits, dim=-1), k=4, dim=-1).indices
+    assert torch.equal(out.topk_indices, base_topk)
+
+    # Verify ODP preserves unnormalized sum when norm_topk_prob=False
+    w_in = torch.tensor([[0.20, 0.12, 0.03, 0.005]])
+    idx_in = torch.tensor([[0, 1, 2, 3]])
+    w_pruned, idx_pruned = online_dynamic_pruning(w_in, idx_in, zero_expert_idx=120, odp_threshold=0.2)
+    assert idx_pruned[0, 2].item() == 120
+    assert torch.allclose(w_pruned.sum(dim=-1), w_in.sum(dim=-1), atol=1e-6)

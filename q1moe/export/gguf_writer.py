@@ -302,6 +302,13 @@ def export_q1moe_to_gguf(
                         GGML_TYPE_F16,
                         _tensor_to_f16_bytes(proj.weight),
                     )
+                    if getattr(proj, "bias", None) is not None:
+                        writer.add_tensor(
+                            f"blk.{l_idx}.{gguf_name}.bias",
+                            tuple(proj.bias.shape),
+                            GGML_TYPE_F32,
+                            _tensor_to_f32_bytes(proj.bias),
+                        )
         for norm_hf, norm_gguf in (("input_layernorm", "attn_norm"), ("post_attention_layernorm", "ffn_norm")):
             n_mod = getattr(layer, norm_hf, None)
             if n_mod is not None and hasattr(n_mod, "weight"):

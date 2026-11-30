@@ -267,8 +267,9 @@ def online_dynamic_pruning(
     if not prune_mask.any():
         return topk_weights, topk_indices
 
+    orig_sum = topk_weights.sum(dim=-1, keepdim=True)
     new_indices = torch.where(prune_mask, torch.full_like(topk_indices, zero_expert_idx), topk_indices)
     new_weights = torch.where(prune_mask, torch.zeros_like(topk_weights), topk_weights)
     denom = new_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-    new_weights = new_weights / denom
+    new_weights = new_weights * (orig_sum / denom)
     return new_weights, new_indices

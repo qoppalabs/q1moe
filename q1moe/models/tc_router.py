@@ -68,15 +68,12 @@ class HeteroTernaryRouter(nn.Module):
             self.bias[: self.num_ffn_experts].zero_()
 
             if self.tc_enabled:
-                self.weight[self.num_ffn_experts : 2 * self.num_ffn_experts].copy_(-w_base)
+                # Zero-init weights so strongly negative pretrained logits never invert into +logits at Step 0.
+                self.weight[self.num_ffn_experts : 2 * self.num_ffn_experts].zero_()
                 self.bias[self.num_ffn_experts : 2 * self.num_ffn_experts].fill_(tc_cfg.neg_init_bias)
 
             if self.num_zero_experts > 0:
-                norms = w_base.norm(dim=-1)
-                low_k = min(4, self.num_ffn_experts)
-                low_idx = torch.topk(-norms, k=low_k).indices
-                seed_row = w_base[low_idx].mean(dim=0, keepdim=True) * 0.1
-                self.weight[self.offset_zero :].copy_(seed_row.expand(self.num_zero_experts, -1))
+                self.weight[self.offset_zero :].zero_()
                 self.bias[self.offset_zero :].fill_(moe_pp_cfg.zero_init_bias)
 
         self.use_gating_residual = bool(moe_pp_cfg.gating_residuals and layer_idx > 0)

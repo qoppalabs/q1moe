@@ -133,28 +133,35 @@ class RetroTrainer:
         last_aux = 0.0
         last_rwd = 0.0
 
-        batch_iter = cache.iter_batches(rt_cfg.batch_size, shuffle=True)
+        batch_iter = cache.iter_masked_batches(rt_cfg.batch_size, shuffle=True)
         for _step in range(total_steps):
             try:
-                ids, t_vals, t_idx = next(batch_iter)
+                ids, mask, t_vals, t_idx = next(batch_iter)
             except StopIteration:
-                batch_iter = cache.iter_batches(rt_cfg.batch_size, shuffle=True)
-                ids, t_vals, t_idx = next(batch_iter)
+                batch_iter = cache.iter_masked_batches(rt_cfg.batch_size, shuffle=True)
+                ids, mask, t_vals, t_idx = next(batch_iter)
 
             ids = ids.to(device)
+            mask = mask.to(device)
             t_vals = t_vals.to(device)
             t_idx = t_idx.to(device)
 
             optimizer.zero_grad(set_to_none=True)
-            out = self.model(input_ids=ids, use_cache=False)
+            out = self.model(input_ids=ids, attention_mask=mask, use_cache=False)
             logits = out.logits  # [B, T, V]
 
             if ids.shape[1] > 1:
                 shift_logits = logits[:, :-1, :].float()
-                shift_labels = ids[:, 1:].long()
+                shift_mask = mask[:, 1:].bool()
+                shift_labels = torch.where(
+                    shift_mask,
+                    ids[:, 1:].long(),
+                    torch.full_like(ids[:, 1:].long(), -100),
+                )
                 ce_loss = F.cross_entropy(
                     shift_logits.reshape(-1, shift_logits.shape[-1]),
                     shift_labels.reshape(-1),
+                    ignore_index=-100,
                 )
             else:
                 ce_loss = logits.float().sum() * 0.0
@@ -164,6 +171,7 @@ class RetroTrainer:
                 t_vals,
                 t_idx,
                 temperature=rt_cfg.kd_temperature,
+                attention_mask=mask,
             )
 
             tracker = getattr(self.model, "q1moe_tracker", None)
@@ -179,7 +187,7 @@ class RetroTrainer:
             rwd_loss = compute_tc_moe_reward_loss(router_outputs, target_skip)
 
             total_loss = (
-                ce_loss
+                rt_cfg.ce_weight * ce_loss
                 + rt_cfg.kd_weight * kd_loss
                 + self.cfg.tc_moe.aux_loss_alpha * aux_loss
                 + self.cfg.tc_moe.reward_loss_alpha * rwd_loss

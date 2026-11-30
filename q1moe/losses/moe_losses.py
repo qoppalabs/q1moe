@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Union
+from typing import List, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -89,6 +89,7 @@ def compute_sparse_kd_loss(
     teacher_topk_logits: torch.Tensor,
     teacher_topk_indices: torch.Tensor,
     temperature: float = 2.0,
+    attention_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Memory-efficient KL divergence computed over cached top-M teacher logits."""
     t = float(temperature)
@@ -99,4 +100,7 @@ def compute_sparse_kd_loss(
     s_log_probs = torch.gather(s_log_probs_full, dim=-1, index=teacher_topk_indices.long())
 
     kl_per_token = (t_probs * (t_log_probs - s_log_probs)).sum(dim=-1)
+    if attention_mask is not None:
+        m = attention_mask.to(device=kl_per_token.device, dtype=kl_per_token.dtype)
+        return ((kl_per_token * m).sum() / m.sum().clamp_min(1.0)) * (t * t)
     return kl_per_token.mean() * (t * t)

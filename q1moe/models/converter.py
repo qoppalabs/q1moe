@@ -120,8 +120,8 @@ def _convert_single_moe_layer(
         gate_up = experts_mod.gate_up_proj.detach()
         down = experts_mod.down_proj.detach()
         # Handle both [E, 2*I, D] and [E, D, 2*I]
-        transposed_gu = gate_up.shape[1] == spec.hidden_size and gate_up.shape[2] == 2 * spec.moe_intermediate_size
-        transposed_dn = down.shape[1] == spec.moe_intermediate_size and down.shape[2] == spec.hidden_size
+        transposed_gu = gate_up.shape[1] == spec.hidden_size and gate_up.shape[2] != spec.hidden_size
+        transposed_dn = down.shape[1] == spec.moe_intermediate_size and down.shape[2] != spec.moe_intermediate_size
 
         if all_ternary:
             gu_3d = gate_up.transpose(1, 2) if transposed_gu else gate_up
@@ -781,6 +781,7 @@ def _build_streaming_causal_masks(
     hf_cfg: Any,
     inputs_embeds: torch.Tensor,
     position_ids: torch.Tensor,
+    attention_mask: Optional[torch.Tensor] = None,
 ) -> Dict[str, Optional[torch.Tensor]]:
     """Build causal masks compatible with transformers 5.x and 4.x decoder layers."""
     try:
@@ -789,7 +790,7 @@ def _build_streaming_causal_masks(
         mask_kwargs = {
             "config": hf_cfg,
             "inputs_embeds": inputs_embeds,
-            "attention_mask": None,
+            "attention_mask": attention_mask,
             "past_key_values": None,
             "position_ids": position_ids,
         }
@@ -803,6 +804,9 @@ def _build_streaming_causal_masks(
         dev = inputs_embeds.device
         mask = torch.full((seq_len, seq_len), torch.finfo(dtype).min, device=dev, dtype=dtype)
         mask = torch.triu(mask, diagonal=1).unsqueeze(0).unsqueeze(0)
+        if attention_mask is not None:
+            pad_mask = (1.0 - attention_mask.to(dtype)).unsqueeze(1).unsqueeze(2) * torch.finfo(dtype).min
+            mask = mask + pad_mask
         return {"full_attention": mask, "sliding_attention": mask}
 
 
@@ -813,6 +817,7 @@ def stream_convert_hf_checkpoint(
     device: str = "cpu",
     cache_dir: Optional[str] = None,
     calibration_batches: Optional[List[torch.Tensor]] = None,
+    calibration_masks: Optional[List[torch.Tensor]] = None,
     return_teacher_cache: bool = False,
     teacher_topk: int = 128,
     evict_shards: bool = True,
@@ -881,12 +886,13 @@ def stream_convert_hf_checkpoint(
             if rotary is not None:
                 rotary.to(device)
             with torch.no_grad():
-                for batch in calibration_batches:
+                for b_i, batch in enumerate(calibration_batches):
                     b_dev = batch.to(device)
+                    m_dev = calibration_masks[b_i].to(device) if calibration_masks is not None else None
                     h = embed(b_dev)
                     pos_ids = torch.arange(h.shape[1], device=device).unsqueeze(0)
                     pos_emb = rotary(h, pos_ids) if rotary is not None else None
-                    masks = _build_streaming_causal_masks(hf_cfg, h, pos_ids)
+                    masks = _build_streaming_causal_masks(hf_cfg, h, pos_ids, attention_mask=m_dev)
                     calib_h.append(h)
                     pos_ids_list.append(pos_ids)
                     pos_embs_list.append(pos_emb)
@@ -972,27 +978,40 @@ def stream_convert_hf_checkpoint(
                 norm_mod.to(device)
             lm_head.to(device)
             all_ids: List[torch.Tensor] = []
+            all_masks: List[torch.Tensor] = []
             all_vals: List[torch.Tensor] = []
             all_idx: List[torch.Tensor] = []
             total_nll = 0.0
             total_tokens = 0
             with torch.no_grad():
-                for ids, h in zip(calibration_batches, calib_h):
+                for b_i, (ids, h) in enumerate(zip(calibration_batches, calib_h)):
+                    mask = (
+                        calibration_masks[b_i].to(device)
+                        if calibration_masks is not None
+                        else torch.ones_like(ids, dtype=torch.long, device=device)
+                    )
                     h_norm = norm_mod(h) if norm_mod is not None else h
                     logits = lm_head(h_norm)
                     k = min(int(teacher_topk), logits.shape[-1])
                     vals, idx = torch.topk(logits, k=k, dim=-1)
                     if ids.shape[1] > 1:
                         shift_logits = logits[:, :-1, :].float()
-                        shift_labels = ids[:, 1:].long().to(logits.device)
+                        shift_mask = mask[:, 1:].bool()
+                        shift_labels = torch.where(
+                            shift_mask,
+                            ids[:, 1:].long().to(logits.device),
+                            torch.full_like(ids[:, 1:].long().to(logits.device), -100),
+                        )
                         loss = F.cross_entropy(
                             shift_logits.reshape(-1, shift_logits.shape[-1]),
                             shift_labels.reshape(-1),
+                            ignore_index=-100,
                             reduction="sum",
                         )
                         total_nll += float(loss.item())
-                        total_tokens += int(shift_labels.numel())
+                        total_tokens += int(shift_mask.sum().item())
                     all_ids.append(ids.cpu())
+                    all_masks.append(mask.cpu())
                     all_vals.append(vals.half().cpu())
                     all_idx.append(idx.int().cpu())
             if norm_mod is not None:
@@ -1004,6 +1023,7 @@ def stream_convert_hf_checkpoint(
                 topk_logits=torch.cat(all_vals, dim=0),
                 topk_indices=torch.cat(all_idx, dim=0),
                 baseline_ppl=baseline_ppl,
+                attention_mask=torch.cat(all_masks, dim=0),
             )
 
         _attach_tracker_reset_hook(model, tracker)

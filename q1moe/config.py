@@ -20,7 +20,7 @@ class TernaryG128Config:
     seed: int = 0x514D4F45
     grid_steps: int = 15
     alt_iters: int = 4
-    quantize_shared_experts: bool = True
+    quantize_shared_experts: bool = False
     quantize_attention: bool = False
     ste_mode: bool = False
 
@@ -33,7 +33,7 @@ class MoEPlusPlusConfig:
     num_copy_experts: int = 1
     num_constant_experts: int = 2
     gating_residuals: bool = True
-    zero_init_bias: float = -1.5
+    zero_init_bias: float = -4.0
 
     @property
     def total_zero_experts(self) -> int:
@@ -45,11 +45,11 @@ class TCMoEConfig:
     """Configuration for ByteDance Seed TC-MoE ternary expert choice {-1, 0, +1}."""
 
     enabled: bool = True
-    neg_init_bias: float = -2.5
+    neg_init_bias: float = -6.0
     merge_opposite_signs: bool = True
     aux_loss_alpha: float = 0.01
-    reward_loss_alpha: float = 0.05
-    target_skip_ratio: float = 0.25
+    reward_loss_alpha: float = 0.15
+    target_skip_ratio: float = 0.20
 
 
 @dataclass
@@ -59,22 +59,23 @@ class MCMoEConfig:
     enabled: bool = True
     target_avg_bits: float = 1.85
     protect_top_expert_fraction: float = 0.0
-    odp_threshold: float = 0.05
+    odp_threshold: float = 0.0
 
 
 @dataclass
 class RetroTrainConfig:
     """Configuration for teacher-cached QAT retro-training."""
 
-    lr_router: float = 2e-3
-    lr_scales: float = 5e-4
+    lr_router: float = 5e-4
+    lr_scales: float = 1e-4
     lr_ste: float = 1e-4
     weight_decay: float = 0.01
     steps_per_cycle: int = 50
     batch_size: int = 2
     seq_len: int = 128
-    kd_temperature: float = 2.0
-    kd_weight: float = 0.5
+    kd_temperature: float = 1.5
+    kd_weight: float = 1.0
+    ce_weight: float = 0.0
     layer_mse_weight: float = 0.1
     mode: str = "scales_and_router"
     gradient_checkpointing: bool = False
@@ -85,9 +86,9 @@ class AutoFeedbackConfig:
     """Configuration for the closed-loop Pareto auto-feedback controller."""
 
     max_cycles: int = 4
-    max_ppl_delta_pct: float = 5.0
-    max_kl_div: float = 0.15
-    min_skip_ratio: float = 0.20
+    max_ppl_delta_pct: float = 25.0
+    max_kl_div: float = 0.80
+    min_skip_ratio: float = 0.15
     max_skip_ratio: float = 0.45
     skip_step_up: float = 0.05
     skip_step_down: float = 0.05
