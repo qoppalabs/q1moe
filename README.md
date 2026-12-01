@@ -68,6 +68,32 @@ python3 -m q1moe.cli inspect --synthetic
 python3 -m q1moe.cli bench --cpp
 ```
 
+## Resume interrupted training
+
+```bash
+# Start a 1,000-step run; save after each 50 steps and after the final step.
+q1moe retro-train --checkpoint checkpoints/init --cache checkpoints/teacher_cache.pt \
+  --out checkpoints/retro --steps 1000 --checkpoint-every 50 --device cuda
+
+# Resume from the last saved step, using the saved schedule and batch order.
+q1moe retro-train --checkpoint checkpoints/init --cache checkpoints/teacher_cache.pt \
+  --out checkpoints/retro --resume-training --device cuda
+
+# Start Auto-Feedback; save its evaluation baseline and each completed cycle.
+q1moe auto-feedback --checkpoint checkpoints/init --cache checkpoints/teacher_cache.pt \
+  --out checkpoints/feedback --cycles 10 --device cuda
+# After an interruption, rerun with --resume-training to skip completed cycles.
+```
+
+Resume needs the original converted checkpoint, the same teacher cache and device type, and the same `--out`.
+The saved run settings take precedence over `--steps`, `--cycles`, and `--steps-per-cycle`.
+Auto-Feedback restarts only the unfinished cycle; its optimizer and scheduler already start fresh each cycle.
+Use a new output directory to start a new run.
+
+`retro_train_state.pt` and `auto_feedback_state.pt` are separate from the final model. Each save replaces
+its previous checkpoint only after writing the new one, so leave disk space for both copies. On Colab or
+preemptible machines, keep the input files and output directory on persistent storage with atomic renames.
+
 ## Integrating with `llama.cpp`
 
 ```bash

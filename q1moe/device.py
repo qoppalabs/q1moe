@@ -7,7 +7,7 @@ from typing import Any, Optional, Tuple, Union
 import torch
 
 
-def _import_torch_xla() -> Tuple[Any, Any]:
+def import_torch_xla() -> Tuple[Any, Any]:
     """Import torch_xla and xla_model if available, else return (None, None)."""
     try:
         import torch_xla  # type: ignore[import-not-found]
@@ -29,7 +29,7 @@ def is_xla_device(dev: Optional[Union[str, torch.device]]) -> bool:
 
 
 def _get_xla_device() -> torch.device:
-    torch_xla, xm = _import_torch_xla()
+    torch_xla, xm = import_torch_xla()
     if torch_xla is None and xm is None:
         raise RuntimeError(
             "TPU requested (--device tpu/xla), but 'torch_xla' is not installed. "
@@ -50,7 +50,7 @@ def resolve_device(device_spec: Optional[Union[str, torch.device]] = "auto") -> 
     if low == "auto":
         if torch.cuda.is_available():
             return torch.device("cuda")
-        torch_xla, xm = _import_torch_xla()
+        torch_xla, xm = import_torch_xla()
         if torch_xla is not None or xm is not None:
             return _get_xla_device()
         mps_backend = getattr(torch.backends, "mps", None)
@@ -81,7 +81,7 @@ def mark_step_if_xla(dev: Optional[Union[str, torch.device]] = None) -> None:
     """Flush pending lazy XLA graphs when executing on a TPU/XLA device."""
     if not is_xla_device(dev):
         return
-    torch_xla, xm = _import_torch_xla()
+    torch_xla, xm = import_torch_xla()
     if torch_xla is not None and hasattr(torch_xla, "sync"):
         torch_xla.sync()
     elif xm is not None:
@@ -91,7 +91,7 @@ def mark_step_if_xla(dev: Optional[Union[str, torch.device]] = None) -> None:
 def optimizer_step(optimizer: torch.optim.Optimizer, dev: Union[str, torch.device]) -> None:
     """Run xm.optimizer_step on XLA/TPU or standard optimizer.step() otherwise."""
     if is_xla_device(dev):
-        _torch_xla, xm = _import_torch_xla()
+        _torch_xla, xm = import_torch_xla()
         if xm is not None:
             xm.optimizer_step(optimizer, barrier=True)
             return

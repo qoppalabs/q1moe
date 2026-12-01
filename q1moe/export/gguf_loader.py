@@ -12,13 +12,14 @@ import torch.nn as nn
 from q1moe.config import Q1MoEConfig
 from q1moe.export.gguf_writer import GGML_TYPE_TQ1_G128, GGUFReader
 from q1moe.models.converter import (
-    Q1MoERuntimeTracker,
-    _attach_tracker_reset_hook,
-    _build_empty_moe_layer_shell,
+    build_empty_moe_layer_shell,
+    install_runtime_tracker,
+    materialize_meta_buffers,
 )
 from q1moe.models.inspector import find_decoder_layers, inspect_moe_model
 
-_TQ1_BYTES = 28
+from q1moe.quant.ternary_g128 import TQ1_G128_GROUP_SIZE
+from q1moe.quant.ternary_g128 import TQ1_G128_SCALE_BYTES, TQ1_G128_TOTAL_BYTES_PER_GROUP
 
 
 def _f(arr: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
@@ -31,9 +32,9 @@ def _tq1_into(
     blocks: np.ndarray,
 ) -> None:
     """blocks: uint8 [num_groups, 28] = fp16 scale (2B) + 26 packed bytes."""
-    scales = blocks[:, :2].copy().view(np.float16).reshape(-1, 1)
+    scales = blocks[:, :TQ1_G128_SCALE_BYTES].copy().view(np.float16).reshape(-1, 1)
     sd[f"{prefix}.scales"] = torch.from_numpy(scales.astype(np.float32))
-    sd[f"{prefix}.packed_trits"] = torch.from_numpy(np.ascontiguousarray(blocks[:, 2:]))
+    sd[f"{prefix}.packed_trits"] = torch.from_numpy(np.ascontiguousarray(blocks[:, TQ1_G128_SCALE_BYTES:]))
 
 
 def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
@@ -42,9 +43,10 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
     cfg = Q1MoEConfig()
     cfg.base_model_id = str(md.get("general.name", cfg.base_model_id))
     hb = int(md.get("q1moe.hadamard_block_size", 128))
-    cfg.ternary.group_size = 128
+    cfg.ternary.group_size = TQ1_G128_GROUP_SIZE
     cfg.ternary.hadamard_rotation = hb > 1
     cfg.ternary.seed = int(md.get("q1moe.hadamard_seed", cfg.ternary.seed))
+    cfg.ternary.random_signs = bool(md.get("q1moe.random_signs", True))
     types = list(md.get("q1moe.zero_expert_types", []))
     cfg.moe_pp.num_zero_experts = types.count("zero")
     cfg.moe_pp.num_copy_experts = types.count("copy")
@@ -94,10 +96,10 @@ def load_q1moe_gguf(
             model = AutoModelForCausalLM.from_config(hf_cfg)
 
         specs = inspect_moe_model(model)
-        tracker = Q1MoERuntimeTracker()
+        moe_blocks = []
         for spec in specs:
-            block = _build_empty_moe_layer_shell(spec, cfg)
-            block._runtime_tracker = tracker
+            block = build_empty_moe_layer_shell(spec, cfg)
+            moe_blocks.append(block)
             setattr(spec.layer_module, spec.moe_attr_name, block)
 
         t = reader.tensors
@@ -131,7 +133,7 @@ def load_q1moe_gguf(
 
             n_exp = int(reader.tensor_shape(f"{bp}.ffn_gate_exps.weight")[0])
             for proj, g_n in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
-                blocks = reader.read_tensor(f"{bp}.{g_n}.weight").reshape(n_exp, -1, _TQ1_BYTES)
+                blocks = reader.read_tensor(f"{bp}.{g_n}.weight").reshape(n_exp, -1, TQ1_G128_TOTAL_BYTES_PER_GROUP)
                 for e in range(n_exp):
                     _tq1_into(sd, f"{mp}.experts.{e}.{proj}", blocks[e])
 
@@ -167,19 +169,12 @@ def load_q1moe_gguf(
                 f"GGUF/model mismatch. missing={bad_missing[:8]} unexpected={list(res.unexpected_keys)[:8]}"
             )
 
-        for mod in model.modules():
-            for b_name, buf in list(mod.named_buffers(recurse=False)):
-                if buf is not None and getattr(buf, "is_meta", False):
-                    if b_name == "inv_freq" and hasattr(mod, "rope_init_fn"):
-                        inv_freq, _ = mod.rope_init_fn(hf_cfg, device="cpu")
-                        mod.register_buffer("inv_freq", inv_freq, persistent=False)
-                    else:
-                        mod.register_buffer(b_name, torch.zeros(buf.shape, dtype=buf.dtype), persistent=False)
+        materialize_meta_buffers(model, hf_cfg)
         leftover = [n for n, p in model.named_parameters() if p.is_meta]
         if leftover:
             raise RuntimeError(f"Parameters left uninitialised after GGUF load: {leftover[:8]}")
 
-        _attach_tracker_reset_hook(model, tracker)
+        install_runtime_tracker(model, moe_blocks)
         model.eval()
         return model.to(target_dev), cfg
     finally:

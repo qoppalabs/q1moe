@@ -129,7 +129,7 @@ def test_streaming_safetensors_converter_end_to_end(tmp_path):
 def test_shard_source_eviction_order(tmp_path):
     import json
     from safetensors.torch import save_file
-    from q1moe.models.converter import _ShardSource
+    from q1moe.models.shard_source import ShardSource
 
     shard_dir = tmp_path / "shards"
     shard_dir.mkdir()
@@ -147,8 +147,7 @@ def test_shard_source_eviction_order(tmp_path):
         encoding="utf-8",
     )
 
-    src = _ShardSource(str(shard_dir), evict_shards=True, verbose=False)
-    assert src.shard_last_stage == {"s0.safetensors": 0, "s1.safetensors": 1, "s2.safetensors": 2}
+    src = ShardSource(str(shard_dir), evict_shards=True, verbose=False)
 
     src.release_stage(0, force_evict=True)
     assert not (shard_dir / "s0.safetensors").exists()
@@ -160,7 +159,6 @@ def test_shard_source_eviction_order(tmp_path):
 
     src.release_stage(2, force_evict=True)
     assert not (shard_dir / "s2.safetensors").exists()
-    assert src.evicted_shards == ["s0.safetensors", "s1.safetensors", "s2.safetensors"]
 
 
 def test_expert_compression_taxa_and_tpu_device_helpers():

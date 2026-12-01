@@ -10,7 +10,6 @@ from q1moe.quant.hadamard import (
 from q1moe.quant.mcmoe_profiler import (
     ExpertSensitivityProfile,
     MCMoEProfiler,
-    online_dynamic_pruning,
     solve_pmq_bit_allocation,
 )
 from q1moe.quant.ternary_g128 import (
@@ -33,5 +32,4 @@ __all__ = [
     "ExpertSensitivityProfile",
     "MCMoEProfiler",
     "solve_pmq_bit_allocation",
-    "online_dynamic_pruning",
 ]

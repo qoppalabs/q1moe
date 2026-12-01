@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import copy
 import json
-import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -12,14 +10,21 @@ from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from q1moe.config import Q1MoEConfig
 from q1moe.device import mark_step_if_xla
-from q1moe.losses.moe_losses import compute_sparse_kd_loss
-from q1moe.models.tc_router import Q1MoESparseBlock
+from q1moe.losses.moe_losses import compute_sparse_kd_loss, perplexity_from_nll, shifted_ce_sum
+from q1moe.models.tc_router import HeteroTernaryRouter, Q1MoESparseBlock
+from q1moe.models.zero_experts import ConstantExpert
+from q1moe.quant.ternary_g128 import TernaryG128Linear
 from q1moe.pipelines.retro_trainer import RetroTrainer
 from q1moe.pipelines.teacher_cache import TeacherDistillationCache
+from q1moe.pipelines.training_checkpoint import (
+    TrainingCheckpoint,
+    check_checkpoint_path,
+    restore_rng_state,
+    restore_training_model,
+)
 
 
 @dataclass
@@ -82,16 +87,17 @@ class AutoFeedbackPipeline:
             key=lambda b: b.layer_idx,
         )
 
+    @staticmethod
+    def _is_boundary_layer(idx: int, num_layers: int) -> bool:
+        # Boundary layers keep lower skip ratios to protect representation quality
+        return num_layers >= 6 and (idx < 2 or idx >= num_layers - 2)
+
     def _init_per_layer_targets(self, num_layers: int) -> List[float]:
         base = float(self.cfg.tc_moe.target_skip_ratio)
-        targets: List[float] = []
-        for idx in range(num_layers):
-            # Boundary layers keep lower skip ratios to protect representation quality
-            if num_layers >= 6 and (idx < 2 or idx >= num_layers - 2):
-                targets.append(max(0.05, 0.5 * base))
-            else:
-                targets.append(base)
-        return targets
+        return [
+            max(0.05, 0.5 * base) if self._is_boundary_layer(idx, num_layers) else base
+            for idx in range(num_layers)
+        ]
 
     def evaluate(
         self,
@@ -122,23 +128,10 @@ class AutoFeedbackPipeline:
                 logits = out.logits
                 batch_toks_t = mask_dev.sum()
 
-                loss_t = None
-                shift_toks_t = None
                 if ids_dev.shape[1] > 1:
-                    shift_logits = logits[:, :-1, :].float()
-                    shift_mask = mask_dev[:, 1:].bool()
-                    shift_labels = torch.where(
-                        shift_mask,
-                        ids_dev[:, 1:].long(),
-                        torch.full_like(ids_dev[:, 1:].long(), -100),
-                    )
-                    loss_t = F.cross_entropy(
-                        shift_logits.reshape(-1, shift_logits.shape[-1]),
-                        shift_labels.reshape(-1),
-                        ignore_index=-100,
-                        reduction="sum",
-                    )
-                    shift_toks_t = shift_mask.sum()
+                    loss_t, shift_toks_t = shifted_ce_sum(logits, ids_dev, mask_dev)
+                else:
+                    loss_t, shift_toks_t = None, None
 
                 kl_t = compute_sparse_kd_loss(
                     logits,
@@ -168,7 +161,7 @@ class AutoFeedbackPipeline:
         if was_training:
             self.model.train()
 
-        val_ppl = math.exp(min(total_nll / max(total_tokens, 1), 20.0))
+        val_ppl = perplexity_from_nll(total_nll, total_tokens)
         base_ppl = max(cache.baseline_ppl, 1e-8)
         ppl_delta_pct = ((val_ppl - base_ppl) / base_ppl) * 100.0
         mean_kl = kl_sum / max(kl_batches, 1)
@@ -199,10 +192,6 @@ class AutoFeedbackPipeline:
 
     def _snapshot_mutable_state(self) -> Dict[str, torch.Tensor]:
         """Snapshot only retro-trained parameters (routers, gating residuals, constant experts, scales)."""
-        from q1moe.models.tc_router import HeteroTernaryRouter
-        from q1moe.models.zero_experts import ConstantExpert
-        from q1moe.quant.ternary_g128 import TernaryG128Linear
-
         snap: Dict[str, torch.Tensor] = {}
         for mod_name, mod in self.model.named_modules():
             prefix = f"{mod_name}." if mod_name else ""
@@ -215,78 +204,92 @@ class AutoFeedbackPipeline:
                     snap[f"{prefix}bias"] = mod.bias.detach().cpu().clone()
         return snap
 
+    def _is_better(self, ev: CycleEvaluation, best: CycleEvaluation) -> bool:
+        kl_limit = max(best.mean_kl_div * 1.15, self.cfg.auto_feedback.max_kl_div)
+        if ev.sla_passed and ev.mean_kl_div <= kl_limit:
+            return not best.sla_passed or (
+                ev.mean_zero_ratio >= best.mean_zero_ratio - 1e-4
+                and ev.val_ppl <= best.val_ppl * 1.02
+            ) or ev.mean_zero_ratio > best.mean_zero_ratio + 0.03
+        return not best.sla_passed and ev.mean_kl_div < best.mean_kl_div
+
     def run(
         self,
         cache: TeacherDistillationCache,
         steps_per_cycle: Optional[int] = None,
         verbose: bool = True,
+        *,
+        checkpoint_path: str | Path | None = None,
+        resume: bool = False,
     ) -> AutoFeedbackReport:
-        """Execute closed-loop feedback: evaluate -> diagnose -> adapt -> retro-train."""
-        af_cfg = self.cfg.auto_feedback
+        """Run feedback, optionally saving the baseline and every completed cycle."""
+        path = check_checkpoint_path(checkpoint_path, resume)
+        checkpoint = TrainingCheckpoint(path, "auto-feedback", cache) if path is not None else None
         blocks = self._moe_blocks()
-        per_layer_targets = self._init_per_layer_targets(len(blocks))
+        cycles: list[CycleEvaluation] = []
+        best_state: dict[str, torch.Tensor] = {}
+        best_eval: CycleEvaluation | None = None
+        finished = False
+        if resume and checkpoint is not None:
+            device = next(self.model.parameters()).device
+            state = checkpoint.load(device)
+            restore_training_model(state, self.model, self.cfg)
+            cycles = [CycleEvaluation(**cycle) for cycle in state["cycles"]]
+            best_eval = cycles[state["best_cycle"]]
+            best_state = {name: tensor.clone() for name, tensor in state["best_state"].items()}
+            per_layer_targets = state["per_layer_targets"]
+            steps_per_cycle = state["steps_per_cycle"]
+            finished = state["finished"]
+            restore_rng_state(state["rng"], device)
+            del state
+            if verbose:
+                print(f"[q1moe] Resuming Auto-Feedback after cycle {cycles[-1].cycle}.", flush=True)
+        else:
+            per_layer_targets = self._init_per_layer_targets(len(blocks))
+            if steps_per_cycle is None:
+                steps_per_cycle = self.cfg.retro_train.steps_per_cycle
+
+        af_cfg = self.cfg.auto_feedback
         trainer = RetroTrainer(self.model, self.cfg)
 
-        cycles: List[CycleEvaluation] = []
-        best_state: Optional[Dict[str, torch.Tensor]] = None
-        best_eval: Optional[CycleEvaluation] = None
+        for c_idx in range(len(cycles), max(af_cfg.max_cycles, 0) + 1):
+            if finished:
+                break
+            action = "initial_eval"
+            speed_headroom = False
+            if cycles:
+                prev = cycles[-1]
+                accuracy_violated = (
+                    prev.ppl_delta_pct > af_cfg.max_ppl_delta_pct
+                    or prev.mean_kl_div > af_cfg.max_kl_div
+                )
+                speed_headroom = (
+                    prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
+                    and prev.mean_zero_ratio < af_cfg.max_skip_ratio
+                )
 
-        # Cycle 0: Baseline converted evaluation before retro-training
-        ev0 = self.evaluate(
-            cache,
-            cycle=0,
-            action_taken="initial_eval",
-            mean_target_skip=sum(per_layer_targets) / max(len(per_layer_targets), 1),
-        )
-        cycles.append(ev0)
-        best_eval = ev0
-        best_state = self._snapshot_mutable_state()
-        if verbose:
-            print(
-                f"[q1moe] [Auto-Feedback Cycle {ev0.cycle}] action={ev0.action_taken} | "
-                f"PPL={ev0.val_ppl:.3f} ({ev0.ppl_delta_pct:+.2f}%) | KL={ev0.mean_kl_div:.4f} | "
-                f"skip={ev0.mean_zero_ratio * 100:.1f}% (k_eff={ev0.effective_active_experts:.2f})",
-                flush=True,
-            )
+                if prev.mean_entropy_ratio < af_cfg.min_entropy_ratio:
+                    self.cfg.tc_moe.aux_loss_alpha = min(0.25, self.cfg.tc_moe.aux_loss_alpha * 1.5)
 
-        for c_idx in range(1, af_cfg.max_cycles + 1):
-            prev = cycles[-1]
-            accuracy_violated = (
-                prev.ppl_delta_pct > af_cfg.max_ppl_delta_pct
-                or prev.mean_kl_div > af_cfg.max_kl_div
-            )
-            speed_headroom = (
-                prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
-                and prev.mean_zero_ratio < af_cfg.max_skip_ratio
-            )
+                if accuracy_violated:
+                    per_layer_targets = [max(0.05, t - af_cfg.skip_step_down) for t in per_layer_targets]
+                    self.cfg.retro_train.kd_weight = min(2.0, self.cfg.retro_train.kd_weight * 1.25)
+                    for b in blocks:
+                        b.odp_threshold = max(0.0, b.odp_threshold - 0.02)
+                    action = "accuracy_recovery_lower_skip_boost_kd"
+                elif speed_headroom:
+                    n_b = len(per_layer_targets)
+                    for i in range(n_b):
+                        if not self._is_boundary_layer(i, n_b):
+                            per_layer_targets[i] = min(af_cfg.max_skip_ratio, per_layer_targets[i] + af_cfg.skip_step_up)
+                    for b in blocks:
+                        if self.cfg.mc_moe.enabled:
+                            b.odp_threshold = min(0.15, b.odp_threshold + 0.01)
+                    action = "speed_ratchet_raise_zero_skip"
+                else:
+                    action = "pareto_polish_retro_train"
 
-            if prev.mean_entropy_ratio < af_cfg.min_entropy_ratio:
-                self.cfg.tc_moe.aux_loss_alpha = min(0.25, self.cfg.tc_moe.aux_loss_alpha * 1.5)
-
-            if accuracy_violated:
-                per_layer_targets = [max(0.05, t - af_cfg.skip_step_down) for t in per_layer_targets]
-                self.cfg.retro_train.kd_weight = min(2.0, self.cfg.retro_train.kd_weight * 1.25)
-                for b in blocks:
-                    b.odp_threshold = max(0.0, b.odp_threshold - 0.02)
-                action = "accuracy_recovery_lower_skip_boost_kd"
-            elif speed_headroom:
-                n_b = len(per_layer_targets)
-                for i in range(n_b):
-                    if n_b < 6 or (2 <= i < n_b - 2):
-                        per_layer_targets[i] = min(af_cfg.max_skip_ratio, per_layer_targets[i] + af_cfg.skip_step_up)
-                for b in blocks:
-                    if self.cfg.mc_moe.enabled:
-                        b.odp_threshold = min(0.15, b.odp_threshold + 0.01)
-                action = "speed_ratchet_raise_zero_skip"
-            else:
-                action = "pareto_polish_retro_train"
-
-            trainer.train(
-                cache=cache,
-                steps=steps_per_cycle,
-                per_layer_target_skip=per_layer_targets,
-                verbose=verbose,
-            )
+                trainer.train(cache, steps=steps_per_cycle, per_layer_target_skip=per_layer_targets, verbose=verbose)
             ev = self.evaluate(
                 cache,
                 cycle=c_idx,
@@ -302,24 +305,29 @@ class AutoFeedbackPipeline:
                     flush=True,
                 )
 
-            # Update Pareto-best: prefer SLA-passing states with higher skip, guarding against KL blow-ups
-            kl_safe = ev.mean_kl_div <= max(best_eval.mean_kl_div * 1.15, af_cfg.max_kl_div)
-            if ev.sla_passed and kl_safe:
-                if (not best_eval.sla_passed) or (
-                    ev.mean_zero_ratio >= best_eval.mean_zero_ratio - 1e-4
-                    and ev.val_ppl <= best_eval.val_ppl * 1.02
-                ) or (ev.mean_zero_ratio > best_eval.mean_zero_ratio + 0.03):
-                    best_eval = ev
-                    best_state = self._snapshot_mutable_state()
-            elif (not best_eval.sla_passed) and (ev.mean_kl_div < best_eval.mean_kl_div):
+            if best_eval is None or self._is_better(ev, best_eval):
                 best_eval = ev
                 best_state = self._snapshot_mutable_state()
 
-            if ev.sla_passed and ev.mean_zero_ratio >= self.cfg.tc_moe.target_skip_ratio and not speed_headroom:
-                break
+            finished = (
+                c_idx > 0 and ev.sla_passed
+                and ev.mean_zero_ratio >= self.cfg.tc_moe.target_skip_ratio and not speed_headroom
+            )
+            if checkpoint is not None:
+                # Continue with the last cycle's weights, not the best-cycle weights returned to callers.
+                checkpoint.save(
+                    self.model,
+                    self.cfg,
+                    cycles=[asdict(cycle) for cycle in cycles],
+                    best_cycle=best_eval.cycle,
+                    best_state=best_state,
+                    per_layer_targets=per_layer_targets,
+                    steps_per_cycle=steps_per_cycle,
+                    finished=finished,
+                )
 
-        if best_state is not None:
-            self.model.load_state_dict(best_state, strict=False)
+        assert best_eval is not None
+        self.model.load_state_dict(best_state, strict=False)
 
         return AutoFeedbackReport(
             baseline_ppl=cache.baseline_ppl,

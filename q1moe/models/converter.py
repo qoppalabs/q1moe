@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
-import re
 import shutil
-import tempfile
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-from safetensors import safe_open
 
 from q1moe.config import Q1MoEConfig
 from q1moe.device import (
@@ -22,7 +19,8 @@ from q1moe.device import (
     resolve_device,
     safetensors_open_device,
 )
-from q1moe.models.inspector import MoELayerSpec, find_decoder_layers, inspect_moe_model
+from q1moe.models.inspector import MOE_ATTR_CANDIDATES, MoELayerSpec, find_decoder_layers, inspect_moe_model
+from q1moe.models.shard_source import ShardSource
 from q1moe.models.tc_router import (
     HeteroTernaryRouter,
     Q1MoESparseBlock,
@@ -40,11 +38,6 @@ class Q1MoERuntimeTracker:
     def __init__(self) -> None:
         self._layer_logits: Dict[int, torch.Tensor] = {}
         self._router_outputs_by_layer: Dict[int, RouterOutput] = {}
-        self._latest_logits: Optional[torch.Tensor] = None
-
-    @property
-    def prev_router_logits(self) -> Optional[torch.Tensor]:
-        return self._latest_logits
 
     @property
     def router_outputs(self) -> List[RouterOutput]:
@@ -53,12 +46,11 @@ class Q1MoERuntimeTracker:
     def reset(self) -> None:
         self._layer_logits.clear()
         self._router_outputs_by_layer.clear()
-        self._latest_logits = None
 
     def get_prev_logits(self, layer_idx: int) -> Optional[torch.Tensor]:
         return self._layer_logits.get(layer_idx - 1)
 
-    def record(self, layer_idx: int, router_out: RouterOutput, detach_prev: bool = True) -> None:
+    def record(self, layer_idx: int, router_out: RouterOutput) -> None:
         # Idempotent under gradient-checkpointing backward recomputation: preserve forward
         # router outputs and per-layer logits so recomputed tensors match forward metadata.
         if layer_idx in self._layer_logits:
@@ -66,7 +58,6 @@ class Q1MoERuntimeTracker:
         detached = router_out.logits.detach()
         self._layer_logits[layer_idx] = detached
         self._router_outputs_by_layer[layer_idx] = router_out
-        self._latest_logits = detached if detach_prev else router_out.logits
 
     def summary(self) -> Dict[str, float]:
         outs = self.router_outputs
@@ -84,12 +75,37 @@ class Q1MoERuntimeTracker:
         }
 
 
-def _attach_tracker_reset_hook(model: nn.Module, tracker: Q1MoERuntimeTracker) -> None:
+def attach_tracker_reset_hook(model: nn.Module, tracker: Q1MoERuntimeTracker) -> None:
     if getattr(model, "_q1moe_reset_hook", None) is not None:
         model._q1moe_reset_hook.remove()
     handle = model.register_forward_pre_hook(lambda _mod, _args, _kwargs=None: tracker.reset())
     model._q1moe_reset_hook = handle
     model.q1moe_tracker = tracker
+
+
+def install_runtime_tracker(model: nn.Module, blocks: List[Q1MoESparseBlock]) -> Q1MoERuntimeTracker:
+    """Create the runtime tracker, bind it to every sparse block, and reset it per forward."""
+    tracker = Q1MoERuntimeTracker()
+    for block in blocks:
+        block._runtime_tracker = tracker
+    attach_tracker_reset_hook(model, tracker)
+    return tracker
+
+
+def materialize_meta_buffers(model: nn.Module, hf_config: Any) -> None:
+    """Replace leftover meta buffers (e.g. rotary inv_freq) with real CPU tensors."""
+    for mod in model.modules():
+        for b_name, buf in list(mod.named_buffers(recurse=False)):
+            if buf is not None and getattr(buf, "is_meta", False):
+                if b_name == "inv_freq" and hasattr(mod, "rope_init_fn"):
+                    inv_freq, _ = mod.rope_init_fn(hf_config, device="cpu")
+                    mod.register_buffer("inv_freq", inv_freq, persistent=False)
+                else:
+                    mod.register_buffer(
+                        b_name,
+                        torch.zeros(buf.shape, dtype=buf.dtype, device="cpu"),
+                        persistent=False,
+                    )
 
 
 def _extract_linear_from_tensor(
@@ -105,6 +121,42 @@ def _extract_linear_from_tensor(
     return lin
 
 
+def _convert_expert_stack_batched(
+    w_gate_3d: torch.Tensor,
+    w_up_3d: torch.Tensor,
+    w_down_3d: torch.Tensor,
+    layer_idx: int,
+    num_experts: int,
+    cfg: Q1MoEConfig,
+    act_diags: List[Optional[torch.Tensor]],
+) -> nn.ModuleList:
+    """Quantize a stacked [E, out, in] expert tensor triple in one batched pass per projection."""
+    tags = [f"L{layer_idx}.E{e_idx}" for e_idx in range(num_experts)]
+    g_mods = TernaryG128Linear.from_batched_3d(w_gate_3d, cfg.ternary, [f"{t}.gate" for t in tags], act_diags)
+    u_mods = TernaryG128Linear.from_batched_3d(w_up_3d, cfg.ternary, [f"{t}.up" for t in tags], act_diags)
+    d_mods = TernaryG128Linear.from_batched_3d(w_down_3d, cfg.ternary, [f"{t}.down" for t in tags], None)
+    return nn.ModuleList([SwiGLUBundleExpert(g, u, d) for g, u, d in zip(g_mods, u_mods, d_mods)])
+
+
+def _convert_single_expert(
+    g_lin: nn.Linear,
+    u_lin: nn.Linear,
+    d_lin: nn.Linear,
+    tag: str,
+    cfg: Q1MoEConfig,
+    fmt: str,
+    act_diag: Optional[torch.Tensor],
+) -> SwiGLUBundleExpert:
+    """Convert one expert's gate/up/down linears, keeping FP16 when the allocation says so."""
+    if fmt == "fp16":
+        return SwiGLUBundleExpert(g_lin, u_lin, d_lin)
+    return SwiGLUBundleExpert(
+        TernaryG128Linear.from_linear(g_lin, cfg.ternary, f"{tag}.gate", act_diag),
+        TernaryG128Linear.from_linear(u_lin, cfg.ternary, f"{tag}.up", act_diag),
+        TernaryG128Linear.from_linear(d_lin, cfg.ternary, f"{tag}.down", None),
+    )
+
+
 def _convert_single_moe_layer(
     spec: MoELayerSpec,
     cfg: Q1MoEConfig,
@@ -117,7 +169,8 @@ def _convert_single_moe_layer(
     device = next(moe_mod.parameters()).device
 
     converted_experts = nn.ModuleList()
-    all_ternary = all(
+    # Whole-expert stacks plus float32 quantization scratch can exceed laptop GPU VRAM.
+    batch_ternary = device.type != "cuda" and all(
         (bit_allocation or {}).get((spec.layer_idx, e_idx), "ternary_g128") != "fp16"
         for e_idx in range(spec.num_experts)
     )
@@ -129,7 +182,7 @@ def _convert_single_moe_layer(
         transposed_gu = gate_up.shape[1] == spec.hidden_size and gate_up.shape[2] != spec.hidden_size
         transposed_dn = down.shape[1] == spec.moe_intermediate_size and down.shape[2] != spec.moe_intermediate_size
 
-        if all_ternary:
+        if batch_ternary:
             gu_3d = gate_up.transpose(1, 2) if transposed_gu else gate_up
             w_gate_3d = gu_3d[:, : spec.moe_intermediate_size, :].contiguous()
             w_up_3d = gu_3d[:, spec.moe_intermediate_size :, :].contiguous()
@@ -138,57 +191,32 @@ def _convert_single_moe_layer(
                 profiler.get_act_sq_diag(spec.layer_idx, e_idx) if profiler is not None else None
                 for e_idx in range(spec.num_experts)
             ]
-            g_mods = TernaryG128Linear.from_batched_3d(
-                w_gate_3d,
-                cfg.ternary,
-                [f"L{spec.layer_idx}.E{e_idx}.gate" for e_idx in range(spec.num_experts)],
-                act_diags,
+            converted_experts = _convert_expert_stack_batched(
+                w_gate_3d, w_up_3d, w_down_3d, spec.layer_idx, spec.num_experts, cfg, act_diags
             )
-            u_mods = TernaryG128Linear.from_batched_3d(
-                w_up_3d,
-                cfg.ternary,
-                [f"L{spec.layer_idx}.E{e_idx}.up" for e_idx in range(spec.num_experts)],
-                act_diags,
-            )
-            d_mods = TernaryG128Linear.from_batched_3d(
-                w_down_3d,
-                cfg.ternary,
-                [f"L{spec.layer_idx}.E{e_idx}.down" for e_idx in range(spec.num_experts)],
-                None,
-            )
-            for g_m, u_m, d_m in zip(g_mods, u_mods, d_mods):
-                converted_experts.append(SwiGLUBundleExpert(g_m, u_m, d_m))
         else:
             for e_idx in range(spec.num_experts):
                 act_diag = profiler.get_act_sq_diag(spec.layer_idx, e_idx) if profiler is not None else None
                 gu_slice = gate_up[e_idx].t() if transposed_gu else gate_up[e_idx]
-                w_gate = gu_slice[: spec.moe_intermediate_size]
-                w_up = gu_slice[spec.moe_intermediate_size :]
-                w_down = down[e_idx].t() if transposed_dn else down[e_idx]
-
-                g_lin = _extract_linear_from_tensor(w_gate)
-                u_lin = _extract_linear_from_tensor(w_up)
-                d_lin = _extract_linear_from_tensor(w_down)
-
                 fmt = (bit_allocation or {}).get((spec.layer_idx, e_idx), "ternary_g128")
-                if fmt == "fp16":
-                    converted_experts.append(SwiGLUBundleExpert(g_lin, u_lin, d_lin))
-                else:
-                    tag = f"L{spec.layer_idx}.E{e_idx}"
-                    converted_experts.append(
-                        SwiGLUBundleExpert(
-                            TernaryG128Linear.from_linear(g_lin, cfg.ternary, f"{tag}.gate", act_diag),
-                            TernaryG128Linear.from_linear(u_lin, cfg.ternary, f"{tag}.up", act_diag),
-                            TernaryG128Linear.from_linear(d_lin, cfg.ternary, f"{tag}.down", None),
-                        )
+                converted_experts.append(
+                    _convert_single_expert(
+                        _extract_linear_from_tensor(gu_slice[: spec.moe_intermediate_size]),
+                        _extract_linear_from_tensor(gu_slice[spec.moe_intermediate_size :]),
+                        _extract_linear_from_tensor(down[e_idx].t() if transposed_dn else down[e_idx]),
+                        f"L{spec.layer_idx}.E{e_idx}",
+                        cfg,
+                        fmt,
+                        act_diag,
                     )
+                )
     else:
         no_bias = all(
             getattr(experts_mod[e_idx], spec.expert_proj_names[p]).bias is None
             for e_idx in range(spec.num_experts)
             for p in ("gate", "up", "down")
         )
-        if all_ternary and no_bias:
+        if batch_ternary and no_bias:
             w_gate_3d = torch.stack(
                 [getattr(experts_mod[e_idx], spec.expert_proj_names["gate"]).weight.detach() for e_idx in range(spec.num_experts)],
                 dim=0,
@@ -205,46 +233,25 @@ def _convert_single_moe_layer(
                 profiler.get_act_sq_diag(spec.layer_idx, e_idx) if profiler is not None else None
                 for e_idx in range(spec.num_experts)
             ]
-            g_mods = TernaryG128Linear.from_batched_3d(
-                w_gate_3d,
-                cfg.ternary,
-                [f"L{spec.layer_idx}.E{e_idx}.gate" for e_idx in range(spec.num_experts)],
-                act_diags,
+            converted_experts = _convert_expert_stack_batched(
+                w_gate_3d, w_up_3d, w_down_3d, spec.layer_idx, spec.num_experts, cfg, act_diags
             )
-            u_mods = TernaryG128Linear.from_batched_3d(
-                w_up_3d,
-                cfg.ternary,
-                [f"L{spec.layer_idx}.E{e_idx}.up" for e_idx in range(spec.num_experts)],
-                act_diags,
-            )
-            d_mods = TernaryG128Linear.from_batched_3d(
-                w_down_3d,
-                cfg.ternary,
-                [f"L{spec.layer_idx}.E{e_idx}.down" for e_idx in range(spec.num_experts)],
-                None,
-            )
-            for g_m, u_m, d_m in zip(g_mods, u_mods, d_mods):
-                converted_experts.append(SwiGLUBundleExpert(g_m, u_m, d_m))
         else:
             for e_idx in range(spec.num_experts):
                 exp = experts_mod[e_idx]
                 act_diag = profiler.get_act_sq_diag(spec.layer_idx, e_idx) if profiler is not None else None
-                g_lin = getattr(exp, spec.expert_proj_names["gate"])
-                u_lin = getattr(exp, spec.expert_proj_names["up"])
-                d_lin = getattr(exp, spec.expert_proj_names["down"])
-
                 fmt = (bit_allocation or {}).get((spec.layer_idx, e_idx), "ternary_g128")
-                if fmt == "fp16":
-                    converted_experts.append(SwiGLUBundleExpert(g_lin, u_lin, d_lin))
-                else:
-                    tag = f"L{spec.layer_idx}.E{e_idx}"
-                    converted_experts.append(
-                        SwiGLUBundleExpert(
-                            TernaryG128Linear.from_linear(g_lin, cfg.ternary, f"{tag}.gate", act_diag),
-                            TernaryG128Linear.from_linear(u_lin, cfg.ternary, f"{tag}.up", act_diag),
-                            TernaryG128Linear.from_linear(d_lin, cfg.ternary, f"{tag}.down", None),
-                        )
+                converted_experts.append(
+                    _convert_single_expert(
+                        getattr(exp, spec.expert_proj_names["gate"]),
+                        getattr(exp, spec.expert_proj_names["up"]),
+                        getattr(exp, spec.expert_proj_names["down"]),
+                        f"L{spec.layer_idx}.E{e_idx}",
+                        cfg,
+                        fmt,
+                        act_diag,
                     )
+                )
 
     shared_exp = None
     if spec.shared_expert_attr is not None:
@@ -312,7 +319,7 @@ def _module_storage_breakdown(mod: nn.Module) -> Tuple[int, int, int]:
     return fp16_bytes, comp_bytes, weight_count
 
 
-def _model_storage_stats(model: nn.Module) -> Dict[str, float]:
+def model_storage_stats(model: nn.Module) -> Dict[str, float]:
     total_bytes = 0
     ternary_bytes = 0
     ternary_weights = 0
@@ -408,6 +415,13 @@ def _model_storage_stats(model: nn.Module) -> Dict[str, float]:
     }
 
 
+def compression_pct_ratio(original_gb: float, compressed_gb: float) -> Tuple[float, float]:
+    """(reduction %, ratio) of compressed vs original size, 0/1 when undefined."""
+    pct = ((1.0 - (compressed_gb / original_gb)) * 100.0) if original_gb > 0 else 0.0
+    ratio = (original_gb / compressed_gb) if compressed_gb > 0 else 1.0
+    return pct, ratio
+
+
 def format_compression_summary(stats: Dict[str, Any], gguf_bytes: Optional[int] = None) -> str:
     """Format model & expert compression sizes and rates into a readable summary."""
     gib = float(1024**3)
@@ -435,12 +449,19 @@ def format_compression_summary(stats: Dict[str, Any], gguf_bytes: Optional[int] 
     ]
     if gguf_bytes is not None and gguf_bytes > 0:
         gguf_gb = gguf_bytes / gib
-        g_pct = ((1.0 - (gguf_gb / orig_gb)) * 100.0) if orig_gb > 0 else 0.0
-        g_ratio = (orig_gb / gguf_gb) if gguf_gb > 0 else 1.0
+        g_pct, g_ratio = compression_pct_ratio(orig_gb, gguf_gb)
         lines.append(
             f"[q1moe] Exported GGUF Size          : {gguf_gb:.2f} GiB | GGUF Compression Taxa: {g_pct:.2f}% ({g_ratio:.2f}x)"
         )
     return "\n".join(lines)
+
+
+def _quantize_attention(layer: nn.Module, layer_idx: int, cfg: Q1MoEConfig) -> None:
+    attn = getattr(layer, "self_attn", None)
+    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        proj = getattr(attn, name, None)
+        if isinstance(proj, nn.Linear):
+            setattr(attn, name, TernaryG128Linear.from_linear(proj, cfg.ternary, f"L{layer_idx}.attn.{name}"))
 
 
 def convert_moe_model(
@@ -473,6 +494,11 @@ def convert_moe_model(
             group_size=cfg.ternary.group_size,
         )
         bit_allocation = solve_pmq_bit_allocation(profiles, target_avg_bits=cfg.mc_moe.target_avg_bits)
+        if "int4_g128" in bit_allocation.values():
+            warnings.warn(
+                "MC-MoE selected int4_g128, which is not implemented; those experts use ternary g128.",
+                stacklevel=2,
+            )
         profiles_summary = {
             "num_experts_profiled": len(profiles),
             "mean_recon_rel_error": sum(p.recon_rel_error for p in profiles) / max(len(profiles), 1),
@@ -481,28 +507,18 @@ def convert_moe_model(
         if was_training:
             model.train()
 
-    tracker = Q1MoERuntimeTracker()
+    blocks: List[Q1MoESparseBlock] = []
     for spec in specs:
         block = _convert_single_moe_layer(spec, cfg, profiler=profiler, bit_allocation=bit_allocation)
-        block._runtime_tracker = tracker
+        blocks.append(block)
         setattr(spec.layer_module, spec.moe_attr_name, block)
 
     if cfg.ternary.quantize_attention:
         for layer_idx, layer in enumerate(find_decoder_layers(model)):
-            attn = getattr(layer, "self_attn", None)
-            if attn is None:
-                continue
-            for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                proj = getattr(attn, proj_name, None)
-                if isinstance(proj, nn.Linear):
-                    setattr(
-                        attn,
-                        proj_name,
-                        TernaryG128Linear.from_linear(proj, cfg.ternary, f"L{layer_idx}.attn.{proj_name}"),
-                    )
+            _quantize_attention(layer, layer_idx, cfg)
 
-    _attach_tracker_reset_hook(model, tracker)
-    stats = _model_storage_stats(model)
+    install_runtime_tracker(model, blocks)
+    stats = model_storage_stats(model)
     report: Dict[str, Any] = {
         "num_moe_layers": len(specs),
         "num_ffn_experts_per_layer": specs[0].num_experts,
@@ -535,43 +551,34 @@ def save_converted_q1moe_checkpoint(
     return out
 
 
-def _build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESparseBlock:
+def _empty_ternary(
+    in_features: int, out_features: int, layer_tag: str, cfg: Q1MoEConfig, bias: bool = False
+) -> TernaryG128Linear:
+    """Empty TernaryG128Linear shell with the config's rotation/sign settings."""
+    t = cfg.ternary
+    return TernaryG128Linear(
+        in_features,
+        out_features,
+        bias=bias,
+        group_size=t.group_size,
+        hadamard_rotation=t.hadamard_rotation,
+        layer_tag=layer_tag,
+        seed=t.seed,
+        ste_mode=t.ste_mode,
+        random_signs=t.random_signs,
+    )
+
+
+def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESparseBlock:
     """Build an empty Q1MoESparseBlock shell for zero-OOM checkpoint loading."""
     experts = nn.ModuleList()
     for e_idx in range(spec.num_experts):
         tag = f"L{spec.layer_idx}.E{e_idx}"
         experts.append(
             SwiGLUBundleExpert(
-                TernaryG128Linear(
-                    spec.hidden_size,
-                    spec.moe_intermediate_size,
-                    bias=False,
-                    group_size=cfg.ternary.group_size,
-                    hadamard_rotation=cfg.ternary.hadamard_rotation,
-                    layer_tag=f"{tag}.gate",
-                    seed=cfg.ternary.seed,
-                    ste_mode=cfg.ternary.ste_mode,
-                ),
-                TernaryG128Linear(
-                    spec.hidden_size,
-                    spec.moe_intermediate_size,
-                    bias=False,
-                    group_size=cfg.ternary.group_size,
-                    hadamard_rotation=cfg.ternary.hadamard_rotation,
-                    layer_tag=f"{tag}.up",
-                    seed=cfg.ternary.seed,
-                    ste_mode=cfg.ternary.ste_mode,
-                ),
-                TernaryG128Linear(
-                    spec.moe_intermediate_size,
-                    spec.hidden_size,
-                    bias=False,
-                    group_size=cfg.ternary.group_size,
-                    hadamard_rotation=cfg.ternary.hadamard_rotation,
-                    layer_tag=f"{tag}.down",
-                    seed=cfg.ternary.seed,
-                    ste_mode=cfg.ternary.ste_mode,
-                ),
+                _empty_ternary(spec.hidden_size, spec.moe_intermediate_size, f"{tag}.gate", cfg),
+                _empty_ternary(spec.hidden_size, spec.moe_intermediate_size, f"{tag}.up", cfg),
+                _empty_ternary(spec.moe_intermediate_size, spec.hidden_size, f"{tag}.down", cfg),
             )
         )
 
@@ -583,36 +590,9 @@ def _build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoES
             if cfg.ternary.quantize_shared_experts:
                 tag = f"L{spec.layer_idx}.shexp"
                 shared_exp = SwiGLUBundleExpert(
-                    TernaryG128Linear(
-                        spec.hidden_size,
-                        sh_inter,
-                        bias=False,
-                        group_size=cfg.ternary.group_size,
-                        hadamard_rotation=cfg.ternary.hadamard_rotation,
-                        layer_tag=f"{tag}.gate",
-                        seed=cfg.ternary.seed,
-                        ste_mode=cfg.ternary.ste_mode,
-                    ),
-                    TernaryG128Linear(
-                        spec.hidden_size,
-                        sh_inter,
-                        bias=False,
-                        group_size=cfg.ternary.group_size,
-                        hadamard_rotation=cfg.ternary.hadamard_rotation,
-                        layer_tag=f"{tag}.up",
-                        seed=cfg.ternary.seed,
-                        ste_mode=cfg.ternary.ste_mode,
-                    ),
-                    TernaryG128Linear(
-                        sh_inter,
-                        spec.hidden_size,
-                        bias=False,
-                        group_size=cfg.ternary.group_size,
-                        hadamard_rotation=cfg.ternary.hadamard_rotation,
-                        layer_tag=f"{tag}.down",
-                        seed=cfg.ternary.seed,
-                        ste_mode=cfg.ternary.ste_mode,
-                    ),
+                    _empty_ternary(spec.hidden_size, sh_inter, f"{tag}.gate", cfg),
+                    _empty_ternary(spec.hidden_size, sh_inter, f"{tag}.up", cfg),
+                    _empty_ternary(sh_inter, spec.hidden_size, f"{tag}.down", cfg),
                 )
             else:
                 shared_exp = raw_shared
@@ -660,12 +640,18 @@ def load_converted_q1moe_checkpoint(
         model = AutoModelForCausalLM.from_config(hf_cfg)
 
     specs = inspect_moe_model(model)
-    tracker = Q1MoERuntimeTracker()
+    blocks = []
     for spec in specs:
-        block = _build_empty_moe_layer_shell(spec, cfg)
-        block._runtime_tracker = tracker
+        block = build_empty_moe_layer_shell(spec, cfg)
+        blocks.append(block)
         setattr(spec.layer_module, spec.moe_attr_name, block)
 
+    state_dict = torch.load(ckpt / "q1moe_model.pt", map_location="cpu", weights_only=True)
+    if cfg.ternary.quantize_attention and not any(
+        ".self_attn." in key and key.endswith(".packed_trits") for key in state_dict
+    ):
+        # Older streaming converters saved dense attention despite this flag.
+        cfg.ternary.quantize_attention = False
     if cfg.ternary.quantize_attention:
         for layer_idx, layer in enumerate(find_decoder_layers(model)):
             attn = getattr(layer, "self_attn", None)
@@ -677,189 +663,25 @@ def load_converted_q1moe_checkpoint(
                     setattr(
                         attn,
                         proj_name,
-                        TernaryG128Linear(
+                        _empty_ternary(
                             proj.in_features,
                             proj.out_features,
+                            f"L{layer_idx}.attn.{proj_name}",
+                            cfg,
                             bias=proj.bias is not None,
-                            group_size=cfg.ternary.group_size,
-                            hadamard_rotation=cfg.ternary.hadamard_rotation,
-                            layer_tag=f"L{layer_idx}.attn.{proj_name}",
-                            seed=cfg.ternary.seed,
-                            ste_mode=cfg.ternary.ste_mode,
                         ),
                     )
 
-    state_dict = torch.load(ckpt / "q1moe_model.pt", map_location="cpu", weights_only=True)
     model.load_state_dict(state_dict, strict=True, assign=True)
     del state_dict
 
     if getattr(hf_cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
         model.tie_weights()
 
-    for mod in model.modules():
-        for b_name, buf in list(mod.named_buffers(recurse=False)):
-            if buf is not None and getattr(buf, "is_meta", False):
-                if b_name == "inv_freq" and hasattr(mod, "rope_init_fn"):
-                    inv_freq, _ = mod.rope_init_fn(hf_cfg, device="cpu")
-                    mod.register_buffer("inv_freq", inv_freq, persistent=False)
-                else:
-                    mod.register_buffer(
-                        b_name,
-                        torch.zeros(buf.shape, dtype=buf.dtype, device="cpu"),
-                        persistent=False,
-                    )
-
-    _attach_tracker_reset_hook(model, tracker)
+    materialize_meta_buffers(model, hf_cfg)
+    install_runtime_tracker(model, blocks)
     target_dev = resolve_device(device)
     return model.to(target_dev), cfg
-
-
-_STAGE_LAYER_RE = re.compile(r"^(?:model\.layers|layers|transformer\.h)\.(\d+)\.")
-
-
-class _ShardSource:
-    """On-demand safetensors shard fetcher with HTTPS fallback and post-layer eviction."""
-
-    def __init__(
-        self,
-        model_id_or_path: str,
-        cache_dir: Optional[str] = None,
-        staging_dir: Optional[Path] = None,
-        evict_shards: bool = True,
-        verbose: bool = True,
-    ) -> None:
-        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-        self.repo_id = model_id_or_path
-        self.cache_dir = cache_dir
-        self.evict_shards = bool(evict_shards)
-        self.verbose = bool(verbose)
-        self.evicted_shards: List[str] = []
-
-        p = Path(model_id_or_path)
-        if p.exists():
-            self.is_remote = False
-            self.local_dir = p
-            self.staging_dir = p
-            self._owns_staging = False
-        else:
-            from huggingface_hub import snapshot_download
-
-            self.is_remote = True
-            if self.verbose:
-                print(f"[q1moe] Fetching config & shard index for {model_id_or_path}...", flush=True)
-            meta_dir = snapshot_download(
-                repo_id=model_id_or_path,
-                cache_dir=cache_dir,
-                allow_patterns=["*.json", "tokenizer*", "*.tiktoken", "*.model"],
-                ignore_patterns=["*.safetensors", "*.bin", "*.pt"],
-            )
-            self.local_dir = Path(meta_dir)
-            if staging_dir is not None:
-                self.staging_dir = Path(staging_dir)
-                self.staging_dir.mkdir(parents=True, exist_ok=True)
-                self._owns_staging = False
-            else:
-                self.staging_dir = Path(tempfile.mkdtemp(prefix="q1moe_shards_"))
-                self._owns_staging = True
-
-        index_path = self.local_dir / "model.safetensors.index.json"
-        self.weight_map: Optional[Dict[str, str]] = None
-        if index_path.exists():
-            self.weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
-
-        self.shard_last_stage: Dict[str, int] = {}
-        if self.weight_map is not None:
-            for key, shard_name in self.weight_map.items():
-                m = _STAGE_LAYER_RE.match(key)
-                stage = (int(m.group(1)) + 1) if m else 0
-                if stage > self.shard_last_stage.get(shard_name, -1):
-                    self.shard_last_stage[shard_name] = stage
-        else:
-            local_shards = sorted(self.local_dir.glob("*.safetensors"))
-            self.shard_names = [s.name for s in local_shards] if local_shards else ["model.safetensors"]
-
-    def get_shard_path(self, shard_name: str) -> Path:
-        if not self.is_remote:
-            return self.local_dir / shard_name
-        local_meta_candidate = self.local_dir / shard_name
-        if local_meta_candidate.exists():
-            return local_meta_candidate
-        staged = self.staging_dir / shard_name
-        if not staged.exists():
-            from huggingface_hub import hf_hub_download
-
-            if self.verbose:
-                print(f"[q1moe] Fetching shard {shard_name}...", flush=True)
-            hf_hub_download(
-                repo_id=self.repo_id,
-                filename=shard_name,
-                local_dir=str(self.staging_dir),
-                cache_dir=self.cache_dir,
-            )
-        return staged
-
-    def load_non_layer_tensors(self, device: Any = "cpu") -> Dict[str, torch.Tensor]:
-        target_dev = resolve_device(device)
-        open_dev = safetensors_open_device(target_dev)
-        tensors: Dict[str, torch.Tensor] = {}
-        if self.weight_map is not None:
-            needed: Dict[str, List[str]] = {}
-            for key, shard_name in self.weight_map.items():
-                if not _STAGE_LAYER_RE.match(key):
-                    needed.setdefault(shard_name, []).append(key)
-            for shard_name, keys in needed.items():
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
-                    for k in keys:
-                        t = f.get_tensor(k)
-                        tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
-        else:
-            for shard_name in self.shard_names:
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
-                    for k in f.keys():
-                        if not _STAGE_LAYER_RE.match(k):
-                            t = f.get_tensor(k)
-                            tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
-        return tensors
-
-    def load_prefix_tensors(self, prefix: str, device: Any) -> Dict[str, torch.Tensor]:
-        target_dev = resolve_device(device)
-        open_dev = safetensors_open_device(target_dev)
-        tensors: Dict[str, torch.Tensor] = {}
-        if self.weight_map is not None:
-            needed: Dict[str, List[str]] = {}
-            for key, shard_name in self.weight_map.items():
-                if key.startswith(prefix):
-                    needed.setdefault(shard_name, []).append(key)
-            for shard_name, keys in needed.items():
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
-                    for k in keys:
-                        t = f.get_tensor(k)
-                        tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
-        else:
-            for shard_name in self.shard_names:
-                with safe_open(self.get_shard_path(shard_name), framework="pt", device=open_dev) as f:
-                    for k in f.keys():
-                        if k.startswith(prefix):
-                            t = f.get_tensor(k)
-                            tensors[k] = t if target_dev.type == open_dev.split(":")[0] else t.to(target_dev)
-        return tensors
-
-    def release_stage(self, stage: int, force_evict: bool = False) -> None:
-        if not (self.evict_shards and (self.is_remote or force_evict)):
-            return
-        if self.weight_map is None:
-            return
-        for shard_name in list(self.shard_last_stage.keys()):
-            if stage >= self.shard_last_stage[shard_name]:
-                target = (self.staging_dir if self.is_remote else self.local_dir) / shard_name
-                if target.exists():
-                    target.unlink()
-                    self.evicted_shards.append(shard_name)
-                self.shard_last_stage.pop(shard_name, None)
-
-    def cleanup(self) -> None:
-        if self._owns_staging and self.staging_dir.exists():
-            shutil.rmtree(self.staging_dir, ignore_errors=True)
 
 
 def _reconcile_unfused_expert_keys(
@@ -867,7 +689,7 @@ def _reconcile_unfused_expert_keys(
     stripped: Dict[str, torch.Tensor],
 ) -> None:
     """Pack unfused per-expert safetensors keys (Qwen/Mixtral) into fused 3D tensors if required."""
-    for moe_attr in ("mlp", "block_sparse_moe", "moe", "feed_forward"):
+    for moe_attr in MOE_ATTR_CANDIDATES:
         moe_mod = getattr(layer, moe_attr, None)
         experts_mod = getattr(moe_mod, "experts", None) if moe_mod is not None else None
         if experts_mod is None or isinstance(experts_mod, nn.ModuleList) or not hasattr(experts_mod, "gate_up_proj"):
@@ -955,16 +777,22 @@ def stream_convert_hf_checkpoint(
     verbose: bool = True,
 ) -> Any:
     """Stream-convert a large HF safetensors MoE checkpoint layer-by-layer without full FP16 OOM."""
-    import math
-    import torch.nn.functional as F
     from accelerate import init_empty_weights
     from transformers import AutoConfig, AutoModelForCausalLM
-    from q1moe.pipelines.teacher_cache import TeacherDistillationCache
+    from q1moe.losses.moe_losses import perplexity_from_nll
+    from q1moe.pipelines.teacher_cache import TeacherDistillationCache, topk_logits_and_ce
+
+    if cfg.mc_moe.enabled and cfg.mc_moe.target_avg_bits != 1.75:
+        warnings.warn(
+            "Streaming conversion uses ternary g128 for every routed expert; "
+            f"MC-MoE target_avg_bits={cfg.mc_moe.target_avg_bits} is not applied.",
+            stacklevel=2,
+        )
 
     out_dir_path = Path(output_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
     target_dev = resolve_device(device)
-    source = _ShardSource(
+    source = ShardSource(
         model_id_or_path,
         cache_dir=cache_dir,
         staging_dir=out_dir_path / "_shard_cache",
@@ -989,19 +817,7 @@ def stream_convert_hf_checkpoint(
         model.load_state_dict(non_layer_tensors, strict=False, assign=True)
         if getattr(hf_cfg, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
             model.tie_weights()
-        # Materialize any remaining non-persistent meta buffers (e.g., rotary_emb.inv_freq)
-        for mod in model.modules():
-            for b_name, buf in list(mod.named_buffers(recurse=False)):
-                if buf is not None and getattr(buf, "is_meta", False):
-                    if b_name == "inv_freq" and hasattr(mod, "rope_init_fn"):
-                        inv_freq, _ = mod.rope_init_fn(hf_cfg, device="cpu")
-                        mod.register_buffer("inv_freq", inv_freq, persistent=False)
-                    else:
-                        mod.register_buffer(
-                            b_name,
-                            torch.zeros(buf.shape, dtype=buf.dtype, device="cpu"),
-                            persistent=False,
-                        )
+        materialize_meta_buffers(model, hf_cfg)
         del non_layer_tensors
         source.release_stage(0)
 
@@ -1034,7 +850,7 @@ def stream_convert_hf_checkpoint(
             if rotary is not None:
                 rotary.to("cpu")
 
-        tracker = Q1MoERuntimeTracker()
+        streamed_blocks: List[Q1MoESparseBlock] = []
 
         # 2. Stream layer-by-layer: load 1 layer -> optional teacher forward + profile -> convert -> free FP16
         for l_idx in range(num_layers):
@@ -1089,9 +905,13 @@ def stream_convert_hf_checkpoint(
                 spec.layer_idx = l_idx
                 n_exp_conv = spec.num_experts
                 block = _convert_single_moe_layer(spec, cfg, profiler=layer_profiler)
-                block._runtime_tracker = tracker
+                streamed_blocks.append(block)
                 setattr(layers[l_idx], spec.moe_attr_name, block)
+                del spec
+            del specs  # Do not keep the replaced MoE weights on device into the next layer.
 
+            if cfg.ternary.quantize_attention:
+                _quantize_attention(layers[l_idx], l_idx, cfg)
             layers[l_idx].to("cpu")
             source.release_stage(l_idx + 1)
             empty_device_cache(target_dev)
@@ -1125,25 +945,8 @@ def stream_convert_hf_checkpoint(
                     )
                     h_norm = norm_mod(h) if norm_mod is not None else h
                     logits = lm_head(h_norm)
-                    k = min(int(teacher_topk), logits.shape[-1])
-                    vals, idx = torch.topk(logits, k=k, dim=-1)
-                    loss_t = None
-                    shift_toks_t = None
-                    if ids.shape[1] > 1:
-                        shift_logits = logits[:, :-1, :].float()
-                        shift_mask = mask[:, 1:].bool()
-                        shift_labels = torch.where(
-                            shift_mask,
-                            ids[:, 1:].long().to(logits.device),
-                            torch.full_like(ids[:, 1:].long().to(logits.device), -100),
-                        )
-                        loss_t = F.cross_entropy(
-                            shift_logits.reshape(-1, shift_logits.shape[-1]),
-                            shift_labels.reshape(-1),
-                            ignore_index=-100,
-                            reduction="sum",
-                        )
-                        shift_toks_t = shift_mask.sum()
+                    ids_dev = ids.to(logits.device)
+                    vals, idx, loss_t, shift_toks_t = topk_logits_and_ce(logits, ids_dev, mask, teacher_topk)
                     mark_step_if_xla(target_dev)
                     if loss_t is not None and shift_toks_t is not None:
                         total_nll += float(loss_t.item())
@@ -1155,7 +958,7 @@ def stream_convert_hf_checkpoint(
             if norm_mod is not None:
                 norm_mod.to("cpu")
             lm_head.to("cpu")
-            baseline_ppl = math.exp(min(total_nll / max(total_tokens, 1), 20.0))
+            baseline_ppl = perplexity_from_nll(total_nll, total_tokens)
             teacher_cache = TeacherDistillationCache(
                 input_ids=torch.cat(all_ids, dim=0),
                 topk_logits=torch.cat(all_vals, dim=0),
@@ -1164,8 +967,8 @@ def stream_convert_hf_checkpoint(
                 attention_mask=torch.cat(all_masks, dim=0),
             )
 
-        _attach_tracker_reset_hook(model, tracker)
-        stats = _model_storage_stats(model)
+        install_runtime_tracker(model, streamed_blocks)
+        stats = model_storage_stats(model)
         out_path = save_converted_q1moe_checkpoint(model, cfg, output_dir, hf_config=hf_cfg)
         report: Dict[str, Any] = {
             "checkpoint_dir": str(out_path),

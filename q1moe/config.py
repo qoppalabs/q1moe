@@ -58,7 +58,6 @@ class MCMoEConfig:
 
     enabled: bool = True
     target_avg_bits: float = 1.85
-    protect_top_expert_fraction: float = 0.0
     odp_threshold: float = 0.0
 
 
@@ -76,7 +75,6 @@ class RetroTrainConfig:
     kd_temperature: float = 1.5
     kd_weight: float = 1.0
     ce_weight: float = 0.0
-    layer_mse_weight: float = 0.1
     mode: str = "scales_and_router"
     gradient_checkpointing: bool = False
 

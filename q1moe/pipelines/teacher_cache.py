@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from q1moe.device import mark_step_if_xla, resolve_device
+from q1moe.losses.moe_losses import perplexity_from_nll, shifted_ce_sum
+
+
+def topk_logits_and_ce(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    topk: int,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Top-M teacher logits/indices for one batch, plus summed next-token CE and its token count."""
+    k = min(int(topk), logits.shape[-1])
+    vals, idx = torch.topk(logits, k=k, dim=-1)
+    if input_ids.shape[1] <= 1:
+        return vals, idx, None, None
+    loss_sum, token_count = shifted_ce_sum(logits, input_ids, attention_mask)
+    return vals, idx, loss_sum, token_count
 
 
 class TeacherDistillationCache:
@@ -68,27 +82,7 @@ class TeacherDistillationCache:
                     else torch.ones_like(ids, dtype=torch.long)
                 )
                 outputs = teacher_model(input_ids=ids, attention_mask=mask, use_cache=False)
-                logits = outputs.logits  # [B, T, V]
-                k = min(int(topk), logits.shape[-1])
-                vals, idx = torch.topk(logits, k=k, dim=-1)
-
-                loss_t = None
-                shift_toks_t = None
-                if ids.shape[1] > 1:
-                    shift_logits = logits[:, :-1, :].float()
-                    shift_mask = mask[:, 1:].bool()
-                    shift_labels = torch.where(
-                        shift_mask,
-                        ids[:, 1:].long(),
-                        torch.full_like(ids[:, 1:].long(), -100),
-                    )
-                    loss_t = F.cross_entropy(
-                        shift_logits.reshape(-1, shift_logits.shape[-1]),
-                        shift_labels.reshape(-1),
-                        ignore_index=-100,
-                        reduction="sum",
-                    )
-                    shift_toks_t = shift_mask.sum()
+                vals, idx, loss_t, shift_toks_t = topk_logits_and_ce(outputs.logits, ids, mask, topk)
 
                 mark_step_if_xla(target_dev)
                 if loss_t is not None and shift_toks_t is not None:
@@ -103,7 +97,7 @@ class TeacherDistillationCache:
         if was_training:
             teacher_model.train()
 
-        baseline_ppl = math.exp(min(total_nll / max(total_tokens, 1), 20.0))
+        baseline_ppl = perplexity_from_nll(total_nll, total_tokens)
         return cls(
             input_ids=torch.cat(all_ids, dim=0),
             topk_logits=torch.cat(all_vals, dim=0),
@@ -111,17 +105,6 @@ class TeacherDistillationCache:
             baseline_ppl=baseline_ppl,
             attention_mask=torch.cat(all_masks, dim=0),
         )
-
-    def iter_batches(
-        self,
-        batch_size: int,
-        shuffle: bool = True,
-    ) -> Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        n = self.num_sequences
-        perm = torch.randperm(n) if shuffle else torch.arange(n)
-        for start in range(0, n, batch_size):
-            idx = perm[start : start + batch_size]
-            yield self.input_ids[idx], self.topk_logits[idx], self.topk_indices[idx]
 
     def iter_masked_batches(
         self,
@@ -132,7 +115,10 @@ class TeacherDistillationCache:
         perm = torch.randperm(n) if shuffle else torch.arange(n)
         for start in range(0, n, batch_size):
             idx = perm[start : start + batch_size]
-            yield self.input_ids[idx], self.attention_mask[idx], self.topk_logits[idx], self.topk_indices[idx]
+            yield self.masked_batch(idx)
+
+    def masked_batch(self, indices: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.input_ids[indices], self.attention_mask[indices], self.topk_logits[indices], self.topk_indices[indices]
 
     def save(self, path: str | Path) -> Path:
         out = Path(path)

@@ -31,6 +31,9 @@ class MoELayerSpec:
     mlp_returns_tuple: bool
 
 
+MOE_ATTR_CANDIDATES = ("mlp", "block_sparse_moe", "moe", "feed_forward")
+
+
 def find_decoder_layers(model: nn.Module) -> nn.ModuleList:
     """Locate the transformer decoder block list across common HF architectures."""
     candidates = [
@@ -56,7 +59,7 @@ def find_decoder_layers(model: nn.Module) -> nn.ModuleList:
 
 
 def _detect_moe_attr(layer: nn.Module) -> Optional[str]:
-    for attr in ("mlp", "block_sparse_moe", "moe", "feed_forward"):
+    for attr in MOE_ATTR_CANDIDATES:
         mod = getattr(layer, attr, None)
         if mod is not None and any(hasattr(mod, e) for e in ("experts",)) and any(
             hasattr(mod, r) for r in ("gate", "router")
@@ -85,6 +88,9 @@ def _detect_mlp_returns_tuple(layer: nn.Module, moe_attr: str, moe_mod: nn.Modul
         src = inspect.getsource(type(layer).forward)
         if f", _ = self.{moe_attr}(" in src or f", router_logits = self.{moe_attr}(" in src:
             return True
+        # The decoder's call wins over stale MoE return annotations (e.g. Qwen2Moe in Transformers 5.5).
+        if any(line.lstrip().startswith(f"hidden_states = self.{moe_attr}(") for line in src.splitlines()):
+            return False
     except (OSError, TypeError):
         pass
     try:

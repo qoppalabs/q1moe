@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Union
+import math
+from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -72,16 +73,35 @@ def compute_tc_moe_reward_loss(
     return torch.stack(losses).mean()
 
 
-def compute_kd_loss(
-    student_logits: torch.Tensor,
-    teacher_logits: torch.Tensor,
-    temperature: float = 2.0,
-) -> torch.Tensor:
-    """Dense temperature-scaled KL divergence D_KL(teacher || student)."""
-    t = float(temperature)
-    t_probs = F.softmax(teacher_logits.detach().float() / t, dim=-1)
-    s_log_probs = F.log_softmax(student_logits.float() / t, dim=-1)
-    return F.kl_div(s_log_probs, t_probs, reduction="batchmean") * (t * t)
+def shifted_ce_sum(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    attention_mask: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Summed next-token CE over unmasked positions, plus the scored-token count."""
+    if attention_mask is None:
+        attention_mask = torch.ones_like(input_ids, dtype=torch.long)
+    if input_ids.shape[1] <= 1:
+        return logits.float().sum() * 0.0, attention_mask.new_zeros(())
+    shift_mask = attention_mask[:, 1:].bool()
+    shift_labels = torch.where(
+        shift_mask,
+        input_ids[:, 1:].long().to(logits.device),
+        torch.full_like(input_ids[:, 1:].long().to(logits.device), -100),
+    )
+    shift_logits = logits[:, :-1, :].float()
+    loss_sum = F.cross_entropy(
+        shift_logits.reshape(-1, shift_logits.shape[-1]),
+        shift_labels.reshape(-1),
+        ignore_index=-100,
+        reduction="sum",
+    )
+    return loss_sum, shift_mask.sum()
+
+
+def perplexity_from_nll(total_nll: float, total_tokens: int) -> float:
+    """Perplexity from a summed NLL, with the shared exp(20) overflow clamp."""
+    return math.exp(min(total_nll / max(total_tokens, 1), 20.0))
 
 
 def compute_sparse_kd_loss(

@@ -11,8 +11,49 @@ import torch.nn.functional as F
 
 from q1moe.config import MoEPlusPlusConfig, TCMoEConfig, TernaryG128Config
 from q1moe.models.zero_experts import build_zero_computation_experts
-from q1moe.quant.mcmoe_profiler import online_dynamic_pruning
 from q1moe.quant.ternary_g128 import TernaryG128Linear
+
+
+def online_dynamic_pruning(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    zero_expert_idx: int,
+    odp_threshold: float,
+    token_entropy: Optional[torch.Tensor] = None,
+    protect_top_fraction: float = 0.15,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """MC-MoE Online Dynamic Pruning: prune weak tail FFN slots on non-critical tokens."""
+    if odp_threshold <= 0.0 or topk_weights.shape[-1] <= 1:
+        return topk_weights, topk_indices
+
+    max_w = topk_weights[:, :1].clamp_min(1e-8)
+    rel_w = topk_weights / max_w
+
+    prune_mask = rel_w < odp_threshold
+    prune_mask[:, 0] = False  # never prune top-1 slot
+
+    if token_entropy is not None and protect_top_fraction > 0.0 and token_entropy.numel() > 1:
+        q = max(0.0, min(1.0, 1.0 - protect_top_fraction))
+        if token_entropy.device.type == "xla":
+            flat_ent = torch.sort(token_entropy.detach().float().reshape(-1))[0]
+            k_idx = max(0, min(flat_ent.numel() - 1, int(round(q * (flat_ent.numel() - 1)))))
+            thresh = flat_ent[k_idx]
+        else:
+            thresh = torch.quantile(token_entropy.detach().float(), q)
+        protected = token_entropy >= thresh
+        prune_mask = prune_mask & (~protected.unsqueeze(-1))
+
+    if prune_mask.device.type != "xla" and not prune_mask.any():
+        return topk_weights, topk_indices
+
+    orig_sum = topk_weights.sum(dim=-1, keepdim=True)
+    new_indices = torch.where(prune_mask, torch.full_like(topk_indices, zero_expert_idx), topk_indices)
+    new_weights = torch.where(prune_mask, torch.zeros_like(topk_weights), topk_weights)
+    denom = new_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    scaled_weights = new_weights * (orig_sum / denom)
+    has_pruned = prune_mask.any(dim=-1, keepdim=True)
+    new_weights = torch.where(has_pruned, scaled_weights, topk_weights)
+    return new_weights, new_indices
 
 
 @dataclass
@@ -237,10 +278,7 @@ class Q1MoESparseBlock(nn.Module):
 
         prev_logits = None
         if self._runtime_tracker is not None:
-            if hasattr(self._runtime_tracker, "get_prev_logits"):
-                prev_logits = self._runtime_tracker.get_prev_logits(self.layer_idx)
-            else:
-                prev_logits = self._runtime_tracker.prev_router_logits
+            prev_logits = self._runtime_tracker.get_prev_logits(self.layer_idx)
 
         router_out = self.gate(
             x_flat,
@@ -250,7 +288,7 @@ class Q1MoESparseBlock(nn.Module):
         self.last_router_output = router_out
 
         if self._runtime_tracker is not None:
-            self._runtime_tracker.record(self.layer_idx, router_out, detach_prev=not self.training)
+            self._runtime_tracker.record(self.layer_idx, router_out)
 
         topk_idx = router_out.topk_indices  # [T, K]
         topk_w = router_out.topk_probs.to(x_flat.dtype)  # [T, K]

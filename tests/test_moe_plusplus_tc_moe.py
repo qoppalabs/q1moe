@@ -102,7 +102,7 @@ def test_tc_moe_opposite_sign_merging_and_loss_gradients():
 
 
 def test_zero_shock_router_init_preserves_large_negative_logits():
-    from q1moe.quant.mcmoe_profiler import online_dynamic_pruning
+    from q1moe.models.tc_router import online_dynamic_pruning
 
     torch.manual_seed(17)
     base_w = torch.randn(60, 128) * 1.5

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Union
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from q1moe.config import Q1MoEConfig
 from q1moe.device import is_xla_device, optimizer_step
@@ -16,10 +15,17 @@ from q1moe.losses.moe_losses import (
     compute_sparse_kd_loss,
     compute_tc_moe_load_balance_loss,
     compute_tc_moe_reward_loss,
+    shifted_ce_sum,
 )
 from q1moe.models.tc_router import HeteroTernaryRouter, Q1MoESparseBlock
 from q1moe.models.zero_experts import ConstantExpert
 from q1moe.pipelines.teacher_cache import TeacherDistillationCache
+from q1moe.pipelines.training_checkpoint import (
+    TrainingCheckpoint,
+    check_checkpoint_path,
+    restore_rng_state,
+    restore_training_model,
+)
 from q1moe.quant.ternary_g128 import TernaryG128Linear
 
 
@@ -36,7 +42,7 @@ class RetroTrainMetrics:
     mean_skip_ratio: float
     effective_active_experts: float
     steps_completed: int
-    step_losses: List[float] = field(default_factory=list)
+    step_losses: list[float] = field(default_factory=list)
 
 
 class RetroTrainer:
@@ -46,20 +52,22 @@ class RetroTrainer:
         self.model = model
         self.cfg = cfg
 
-    def _collect_moe_blocks(self) -> List[Q1MoESparseBlock]:
+    def _collect_moe_blocks(self) -> list[Q1MoESparseBlock]:
         return [m for m in self.model.modules() if isinstance(m, Q1MoESparseBlock)]
 
     def _configure_trainable_params(
         self,
         mode: str,
-        active_scale_layers: Optional[Set[int]] = None,
-    ) -> List[Dict[str, object]]:
+        active_scale_layers: set[int] | None = None,
+        *,
+        resume: bool = False,
+    ) -> list[dict[str, Any]]:
         for p in self.model.parameters():
             p.requires_grad_(False)
 
-        router_params: List[nn.Parameter] = []
-        scale_params: List[nn.Parameter] = []
-        ste_params: List[nn.Parameter] = []
+        router_params: list[nn.Parameter] = []
+        scale_params: list[nn.Parameter] = []
+        ste_params: list[nn.Parameter] = []
 
         for mod in self.model.modules():
             if isinstance(mod, (HeteroTernaryRouter, ConstantExpert)):
@@ -76,12 +84,14 @@ class RetroTrainer:
                     mod.scales.requires_grad_(True)
                     scale_params.append(mod.scales)
                     if mode == "full_ste":
-                        mod.enable_ste_mode()
-                        if mod.latent_weight is not None:
-                            mod.latent_weight.requires_grad_(True)
-                            ste_params.append(mod.latent_weight)
+                        if not resume:
+                            mod.enable_ste_mode()
+                        if mod.latent_weight is None:
+                            raise RuntimeError("Full STE training requires latent weights.")
+                        mod.latent_weight.requires_grad_(True)
+                        ste_params.append(mod.latent_weight)
 
-        param_groups: List[Dict[str, object]] = []
+        param_groups: list[dict[str, Any]] = []
         if router_params:
             param_groups.append({"params": router_params, "lr": self.cfg.retro_train.lr_router})
         if scale_params:
@@ -98,29 +108,41 @@ class RetroTrainer:
     def train(
         self,
         cache: TeacherDistillationCache,
-        steps: Optional[int] = None,
-        per_layer_target_skip: Optional[Union[float, List[float]]] = None,
-        active_scale_layers: Optional[Set[int]] = None,
+        steps: int | None = None,
+        per_layer_target_skip: float | list[float] | None = None,
+        active_scale_layers: set[int] | None = None,
         verbose: bool = True,
+        *,
+        checkpoint_path: str | Path | None = None,
+        checkpoint_every: int = 50,
+        resume: bool = False,
     ) -> RetroTrainMetrics:
-        """Run QAT + distillation retro-training over cached teacher log-probabilities."""
+        """Train through `steps` total updates, or resume using the saved training settings."""
+        path = check_checkpoint_path(checkpoint_path, resume)
+        if path is not None and checkpoint_every < 1:
+            raise ValueError("checkpoint_every must be positive.")
+        device = next(self.model.parameters()).device
+        checkpoint = TrainingCheckpoint(path, "retro-train", cache) if path is not None else None
+        state = checkpoint.load(device) if resume and checkpoint is not None else None
+        if state is not None:
+            restore_training_model(state, self.model, self.cfg)
+            steps = state["total_steps"]
+            per_layer_target_skip = state["target_skip"]
+            saved_layers = state["active_scale_layers"]
+            active_scale_layers = None if saved_layers is None else set(saved_layers)
+
         rt_cfg = self.cfg.retro_train
         total_steps = int(steps if steps is not None else rt_cfg.steps_per_cycle)
-        target_skip = (
-            per_layer_target_skip
-            if per_layer_target_skip is not None
-            else self.cfg.tc_moe.target_skip_ratio
-        )
+        target_skip = self.cfg.tc_moe.target_skip_ratio if per_layer_target_skip is None else per_layer_target_skip
+        if total_steps < 0 or rt_cfg.batch_size < 1 or (total_steps > 0 and cache.num_sequences == 0):
+            raise ValueError("Retro-training requires non-negative steps, a positive batch size, and a non-empty cache.")
 
-        device = next(self.model.parameters()).device
-        if (
-            rt_cfg.gradient_checkpointing
-            and not is_xla_device(device)
-            and hasattr(self.model, "gradient_checkpointing_enable")
-        ):
-            self.model.gradient_checkpointing_enable()
+        enable_checkpointing = getattr(self.model, "gradient_checkpointing_enable", None)
+        if rt_cfg.gradient_checkpointing and not is_xla_device(device) and callable(enable_checkpointing):
+            # Frozen embeddings produce non-grad inputs, which reentrant checkpointing requires.
+            enable_checkpointing(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-        param_groups = self._configure_trainable_params(rt_cfg.mode, active_scale_layers)
+        param_groups = self._configure_trainable_params(rt_cfg.mode, active_scale_layers, resume=state is not None)
         if not param_groups:
             raise RuntimeError("No trainable parameters found in RetroTrainer.")
 
@@ -131,19 +153,37 @@ class RetroTrainer:
         tc_enabled = blocks[0].gate.tc_enabled if blocks else self.cfg.tc_moe.enabled
 
         self.model.train()
-        step_losses: List[float] = []
-        last_ce = 0.0
-        last_kd = 0.0
-        last_aux = 0.0
-        last_rwd = 0.0
+        tracker = getattr(self.model, "q1moe_tracker", None)
+        step_losses: list[float] = []
+        last_ce = last_kd = last_aux = last_rwd = 0.0
+        summary = tracker.summary() if total_steps == 0 and tracker is not None else {}
+        global_step = batch_offset = 0
+        batch_order = torch.empty(0, dtype=torch.long, device="cpu")
+        if state is not None:
+            scheduler.load_state_dict(state["scheduler"])
+            optimizer.load_state_dict(state["optimizer"])
+            # AdamW can retain CPU tensors from the mmap, pinning a replaced file on disk.
+            for param_state in optimizer.state.values():
+                for key, value in param_state.items():
+                    if isinstance(value, torch.Tensor) and value.device.type == "cpu":
+                        param_state[key] = value.clone()
+            global_step = state["global_step"]
+            batch_order, batch_offset = state["batch_order"].clone(), state["batch_offset"]
+            step_losses = state["step_losses"]
+            last_ce, last_kd, last_aux, last_rwd = state["last_losses"]
+            summary = state["summary"]
+            restore_rng_state(state["rng"], device)
+            del state
+            if verbose:
+                print(f"[q1moe] Resuming retro-training at step {global_step}/{total_steps}.", flush=True)
 
-        batch_iter = cache.iter_masked_batches(rt_cfg.batch_size, shuffle=True)
-        for _step in range(total_steps):
-            try:
-                ids, mask, t_vals, t_idx = next(batch_iter)
-            except StopIteration:
-                batch_iter = cache.iter_masked_batches(rt_cfg.batch_size, shuffle=True)
-                ids, mask, t_vals, t_idx = next(batch_iter)
+        for step_num in range(global_step + 1, total_steps + 1):
+            if batch_offset == batch_order.numel():
+                batch_order = torch.randperm(cache.num_sequences, device="cpu")
+                batch_offset = 0
+            indices = batch_order[batch_offset : batch_offset + rt_cfg.batch_size]
+            batch_offset += indices.numel()
+            ids, mask, t_vals, t_idx = cache.masked_batch(indices)
 
             ids = ids.to(device)
             mask = mask.to(device)
@@ -154,21 +194,8 @@ class RetroTrainer:
             out = self.model(input_ids=ids, attention_mask=mask, use_cache=False)
             logits = out.logits  # [B, T, V]
 
-            if ids.shape[1] > 1:
-                shift_logits = logits[:, :-1, :].float()
-                shift_mask = mask[:, 1:].bool()
-                shift_labels = torch.where(
-                    shift_mask,
-                    ids[:, 1:].long(),
-                    torch.full_like(ids[:, 1:].long(), -100),
-                )
-                ce_loss = F.cross_entropy(
-                    shift_logits.reshape(-1, shift_logits.shape[-1]),
-                    shift_labels.reshape(-1),
-                    ignore_index=-100,
-                )
-            else:
-                ce_loss = logits.float().sum() * 0.0
+            ce_sum, ce_tokens = shifted_ce_sum(logits, ids, mask)
+            ce_loss = ce_sum / ce_tokens.clamp_min(1)
 
             kd_loss = compute_sparse_kd_loss(
                 logits,
@@ -178,7 +205,6 @@ class RetroTrainer:
                 attention_mask=mask,
             )
 
-            tracker = getattr(self.model, "q1moe_tracker", None)
             router_outputs = tracker.router_outputs if tracker is not None else [
                 b.last_router_output for b in blocks if b.last_router_output is not None
             ]
@@ -198,7 +224,7 @@ class RetroTrainer:
             )
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(
-                [p for g in param_groups for p in g["params"]], max_norm=1.0
+                [p for g in optimizer.param_groups for p in g["params"]], max_norm=1.0
             )
             optimizer_step(optimizer, device)
             scheduler.step()
@@ -209,25 +235,38 @@ class RetroTrainer:
             last_kd = float(kd_loss.item())
             last_aux = float(aux_loss.item())
             last_rwd = float(rwd_loss.item())
-            if verbose and total_steps >= 5:
-                step_num = _step + 1
-                if step_num == 1 or step_num == total_steps or (step_num % 5 == 0):
-                    step_skip = (
-                        float(tracker.summary().get("mean_zero_ratio", 0.0))
-                        if tracker is not None
-                        else 0.0
-                    )
-                    print(
-                        f"[q1moe]   retro-train step {step_num}/{total_steps} | "
-                        f"loss={loss_val:.4f} (ce={last_ce:.4f}, kd={last_kd:.4f}, skip={step_skip * 100:.1f}%)",
-                        flush=True,
-                    )
+            save_now = checkpoint is not None and (step_num % checkpoint_every == 0 or step_num == total_steps)
+            log_now = verbose and total_steps >= 5 and (step_num in (1, total_steps) or step_num % 5 == 0)
+            if tracker is not None and (save_now or log_now or step_num == total_steps):
+                summary = tracker.summary()
+            if log_now:
+                step_skip = float(summary.get("mean_zero_ratio", 0.0))
+                print(
+                    f"[q1moe]   retro-train step {step_num}/{total_steps} | "
+                    f"loss={loss_val:.4f} (ce={last_ce:.4f}, kd={last_kd:.4f}, skip={step_skip * 100:.1f}%)",
+                    flush=True,
+                )
+            if checkpoint is not None and save_now:
+                # Preserve latent weights and their optimizer state before the final STE repack.
+                checkpoint.save(
+                    self.model,
+                    self.cfg,
+                    global_step=step_num,
+                    total_steps=total_steps,
+                    optimizer=optimizer.state_dict(),
+                    scheduler=scheduler.state_dict(),
+                    batch_order=batch_order,
+                    batch_offset=batch_offset,
+                    active_scale_layers=None if active_scale_layers is None else sorted(active_scale_layers),
+                    target_skip=target_skip,
+                    step_losses=step_losses,
+                    last_losses=(last_ce, last_kd, last_aux, last_rwd),
+                    summary=summary,
+                )
 
         if rt_cfg.mode == "full_ste":
             self._cleanup_ste()
 
-        tracker = getattr(self.model, "q1moe_tracker", None)
-        summary = tracker.summary() if tracker is not None else {}
         return RetroTrainMetrics(
             initial_loss=step_losses[0] if step_losses else 0.0,
             final_loss=step_losses[-1] if step_losses else 0.0,

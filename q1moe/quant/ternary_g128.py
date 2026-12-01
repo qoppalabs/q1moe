@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import List, Optional, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -17,7 +18,8 @@ from q1moe.quant.hadamard import (
 
 TQ1_G128_GROUP_SIZE = 128
 TQ1_G128_PACKED_BYTES = 26
-TQ1_G128_TOTAL_BYTES_PER_GROUP = 28  # 2 bytes FP16 scale + 26 bytes packed trits = 1.75 bpw
+TQ1_G128_SCALE_BYTES = 2  # FP16 scale prefix in every serialized block
+TQ1_G128_TOTAL_BYTES_PER_GROUP = TQ1_G128_SCALE_BYTES + TQ1_G128_PACKED_BYTES  # 28 B/group = 1.75 bpw
 
 
 def _rotated_act_diag_approx(
@@ -155,6 +157,8 @@ class TernaryG128Linear(nn.Module):
         layer_tag: str = "",
         seed: int = 0x514D4F45,
         ste_mode: bool = False,
+        *,
+        random_signs: bool = True,
     ) -> None:
         super().__init__()
         self.in_features = int(in_features)
@@ -179,7 +183,7 @@ class TernaryG128Linear(nn.Module):
             torch.full((self.num_groups, TQ1_G128_PACKED_BYTES), 121, dtype=torch.uint8),
         )
         self.scales = nn.Parameter(torch.ones((self.num_groups, 1), dtype=torch.float32))
-        if self.hadamard_rotation:
+        if self.hadamard_rotation and random_signs:
             self.register_buffer(
                 "signs",
                 deterministic_sign_vector(self.in_features, self.seed, self.layer_tag, dtype=torch.float32),
@@ -216,13 +220,11 @@ class TernaryG128Linear(nn.Module):
             layer_tag=layer_tag,
             seed=cfg.seed,
             ste_mode=cfg.ste_mode,
+            random_signs=cfg.random_signs,
         ).to(device=device)
 
         if cfg.hadamard_rotation:
-            if not cfg.random_signs:
-                module.signs = None
-            signs_vec = module.signs
-            w_rot = apply_orthogonal_rotation(w.float(), signs_vec, block_size=block_size)
+            w_rot = apply_orthogonal_rotation(w.float(), module.signs, block_size=block_size)
         else:
             w_rot = w.float()
 
@@ -329,10 +331,9 @@ class TernaryG128Linear(nn.Module):
                 layer_tag=layer_tags[e_idx],
                 seed=cfg.seed,
                 ste_mode=cfg.ste_mode,
+                random_signs=cfg.random_signs,
             ).to(device=device)
-            if cfg.hadamard_rotation and not cfg.random_signs:
-                mod.signs = None
-            elif signs_list is not None and mod.signs is not None:
+            if signs_list is not None and mod.signs is not None:
                 mod.signs.copy_(signs_list[e_idx])
 
             s_i = e_idx * groups_per_exp
@@ -407,3 +408,11 @@ class TernaryG128Linear(nn.Module):
             w_eff = self.dequantize_weight_rot(dtype=x_rot.dtype)
         bias = self.bias.to(x_rot.dtype) if self.bias is not None else None
         return F.linear(x_rot, w_eff, bias)
+
+
+def pack_ternary_layer_bytes(layer: "TernaryG128Linear") -> np.ndarray:
+    """Serialize a layer as contiguous TQ1 blocks [num_groups, 28]: FP16 scale + packed trits."""
+    scales_f16 = layer.scales.detach().cpu().to(torch.float16).numpy().view(np.uint8).reshape(-1, TQ1_G128_SCALE_BYTES)
+    qs_u8 = layer.packed_trits.detach().cpu().numpy().reshape(-1, TQ1_G128_PACKED_BYTES)
+    blocks = np.concatenate([scales_f16, qs_u8], axis=1)
+    return np.ascontiguousarray(blocks, dtype=np.uint8)

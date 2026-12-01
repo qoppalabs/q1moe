@@ -27,15 +27,6 @@ def _fnv1a_64(text: str) -> int:
     return h
 
 
-def _splitmix64_next(state: int) -> tuple[int, int]:
-    state = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
-    z = state
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
-    z = z ^ (z >> 31)
-    return state, z
-
-
 def deterministic_sign_vector(
     dim: int,
     seed: int,

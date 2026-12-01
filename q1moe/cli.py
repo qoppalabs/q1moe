@@ -127,31 +127,47 @@ def _cmd_convert(args: argparse.Namespace) -> int:
 
 
 def _cmd_retro_train(args: argparse.Namespace) -> int:
-    from q1moe.models.converter import load_converted_q1moe_checkpoint, save_converted_q1moe_checkpoint
+    from q1moe.models.converter import (
+        load_converted_q1moe_checkpoint,
+        save_converted_q1moe_checkpoint,
+    )
     from q1moe.pipelines.retro_trainer import RetroTrainer
     from q1moe.pipelines.teacher_cache import TeacherDistillationCache
+    from q1moe.pipelines.training_checkpoint import check_checkpoint_path
 
+    path = check_checkpoint_path(Path(args.out) / "retro_train_state.pt", args.resume_training)
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device=args.device)
     cache = TeacherDistillationCache.load(args.cache)
     trainer = RetroTrainer(model, cfg)
-    metrics = trainer.train(cache=cache, steps=args.steps)
+    metrics = trainer.train(
+        cache,
+        steps=args.steps,
+        checkpoint_path=path,
+        checkpoint_every=args.checkpoint_every,
+        resume=args.resume_training,
+    )
     save_converted_q1moe_checkpoint(model, cfg, args.out)
     print(json.dumps(metrics.__dict__, indent=2, default=str))
     return 0
 
 
 def _cmd_auto_feedback(args: argparse.Namespace) -> int:
-    from q1moe.models.converter import load_converted_q1moe_checkpoint, save_converted_q1moe_checkpoint
+    from q1moe.models.converter import (
+        load_converted_q1moe_checkpoint,
+        save_converted_q1moe_checkpoint,
+    )
     from q1moe.pipelines.auto_feedback import AutoFeedbackPipeline
     from q1moe.pipelines.teacher_cache import TeacherDistillationCache
+    from q1moe.pipelines.training_checkpoint import check_checkpoint_path
 
+    out_dir = Path(args.out)
+    path = check_checkpoint_path(out_dir / "auto_feedback_state.pt", args.resume_training)
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device=args.device)
     cache = TeacherDistillationCache.load(args.cache)
     af = AutoFeedbackPipeline(model, cfg)
     if args.cycles is not None:
         cfg.auto_feedback.max_cycles = args.cycles
-    report = af.run(cache=cache, steps_per_cycle=args.steps_per_cycle)
-    out_dir = Path(args.out)
+    report = af.run(cache, steps_per_cycle=args.steps_per_cycle, checkpoint_path=path, resume=args.resume_training)
     save_converted_q1moe_checkpoint(model, cfg, out_dir)
     report.save_json(out_dir / "auto_feedback_report.json")
     print(json.dumps(report.to_dict(), indent=2))
@@ -161,19 +177,19 @@ def _cmd_auto_feedback(args: argparse.Namespace) -> int:
 def _cmd_export_gguf(args: argparse.Namespace) -> int:
     from q1moe.export.gguf_writer import export_q1moe_to_gguf
     from q1moe.models.converter import (
-        _model_storage_stats,
+        compression_pct_ratio,
         format_compression_summary,
         load_converted_q1moe_checkpoint,
+        model_storage_stats,
     )
 
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device="cpu")
-    stats = _model_storage_stats(model)
+    stats = model_storage_stats(model)
     out_file = export_q1moe_to_gguf(model, cfg, args.out, mode=args.mode)
     gguf_bytes = out_file.stat().st_size
     gguf_gb = gguf_bytes / (1024**3)
     orig_gb = float(stats.get("estimated_fp16_gb", 0.0))
-    gguf_comp_pct = ((1.0 - (gguf_gb / orig_gb)) * 100.0) if orig_gb > 0 else 0.0
-    gguf_comp_ratio = (orig_gb / gguf_gb) if gguf_gb > 0 else 1.0
+    gguf_comp_pct, gguf_comp_ratio = compression_pct_ratio(orig_gb, gguf_gb)
     print(format_compression_summary(stats, gguf_bytes=gguf_bytes), flush=True)
     print(
         json.dumps(
@@ -199,8 +215,9 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
     from q1moe.device import is_xla_device, resolve_device
     from q1moe.export.gguf_writer import export_q1moe_to_gguf
     from q1moe.models.converter import (
-        _model_storage_stats,
+        compression_pct_ratio,
         format_compression_summary,
+        model_storage_stats,
         load_converted_q1moe_checkpoint,
         save_converted_q1moe_checkpoint,
         stream_convert_hf_checkpoint,
@@ -230,7 +247,7 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
         cfg.retro_train.steps_per_cycle = args.steps_per_cycle
         cfg.auto_feedback.max_cycles = args.cycles
         cache = TeacherDistillationCache.load(cache_path)
-        conv_report = {"resumed_from": str(init_dir), **_model_storage_stats(model)}
+        conv_report = {"resumed_from": str(init_dir), **model_storage_stats(model)}
     else:
         calib_batches, calib_masks = _build_calibration_batches(
             args.model,
@@ -272,8 +289,7 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
     gguf_bytes = gguf_path.stat().st_size
     gguf_gb = gguf_bytes / (1024**3)
     orig_gb = float(conv_report.get("estimated_fp16_gb", 0.0))
-    gguf_comp_pct = ((1.0 - (gguf_gb / orig_gb)) * 100.0) if orig_gb > 0 else 0.0
-    gguf_comp_ratio = (orig_gb / gguf_gb) if gguf_gb > 0 else 1.0
+    gguf_comp_pct, gguf_comp_ratio = compression_pct_ratio(orig_gb, gguf_gb)
     print(format_compression_summary(conv_report, gguf_bytes=gguf_bytes), flush=True)
 
     summary = {
@@ -454,7 +470,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt.add_argument("--checkpoint", required=True)
     p_rt.add_argument("--cache", required=True)
     p_rt.add_argument("--out", required=True)
-    p_rt.add_argument("--steps", type=int, default=50)
+    p_rt.add_argument("--steps", type=int, default=50, help="Total steps for a new run")
+    p_rt.add_argument("--checkpoint-every", type=int, default=50, help="Save training state every N steps (default: 50)")
+    p_rt.add_argument("--resume-training", action="store_true", help="Resume from --out/retro_train_state.pt")
     p_rt.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_rt.set_defaults(func=_cmd_retro_train)
 
@@ -462,8 +480,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_af.add_argument("--checkpoint", required=True)
     p_af.add_argument("--cache", required=True)
     p_af.add_argument("--out", required=True)
-    p_af.add_argument("--cycles", type=int, default=None)
+    p_af.add_argument("--cycles", type=int, default=None, help="Maximum training cycles for a new run")
     p_af.add_argument("--steps-per-cycle", type=int, default=None)
+    p_af.add_argument("--resume-training", action="store_true", help="Resume from --out/auto_feedback_state.pt")
     p_af.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_af.set_defaults(func=_cmd_auto_feedback)
 

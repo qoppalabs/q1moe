@@ -63,9 +63,6 @@ def load_q1moe_cpp_lib() -> ctypes.CDLL:
     lib.q1moe_fwht_inplace.argtypes = [c_f32_p, ctypes.c_int, ctypes.c_int, c_f32_p, ctypes.c_int]
     lib.q1moe_fwht_inplace.restype = None
 
-    lib.q1moe_quantize_row_tq1_g128.argtypes = [c_f32_p, c_void_p, ctypes.c_int]
-    lib.q1moe_quantize_row_tq1_g128.restype = None
-
     lib.q1moe_dequantize_row_tq1_g128.argtypes = [c_void_p, c_f32_p, ctypes.c_int]
     lib.q1moe_dequantize_row_tq1_g128.restype = None
 
@@ -85,18 +82,6 @@ def load_q1moe_cpp_lib() -> ctypes.CDLL:
 
     _LIB_INSTANCE = lib
     return lib
-
-
-def pack_ternary_layer_bytes(layer: "TernaryG128Linear") -> "np.ndarray":
-    """Pack a TernaryG128Linear into contiguous C block_tq1_g128 bytes [num_groups, 28]."""
-    import numpy as np
-    import torch
-    from q1moe.quant.ternary_g128 import TQ1_G128_PACKED_BYTES
-
-    scales_f16 = layer.scales.detach().cpu().to(torch.float16).numpy().view(np.uint8).reshape(-1, 2)
-    qs_u8 = layer.packed_trits.detach().cpu().numpy().reshape(-1, TQ1_G128_PACKED_BYTES)
-    blocks = np.concatenate([scales_f16, qs_u8], axis=1)
-    return np.ascontiguousarray(blocks, dtype=np.uint8)
 
 
 def cpp_fwht(x: "torch.Tensor", signs: Optional["torch.Tensor"] = None, block_size: int = 128) -> "torch.Tensor":
@@ -128,10 +113,12 @@ def cpp_dequantize_tq1_g128(layer: "TernaryG128Linear") -> "torch.Tensor":
     import numpy as np
     import torch
 
+    from q1moe.quant.ternary_g128 import TQ1_G128_TOTAL_BYTES_PER_GROUP, pack_ternary_layer_bytes
+
     lib = load_q1moe_cpp_lib()
     blocks = pack_ternary_layer_bytes(layer)
     blocks_per_row = layer.padded_in_features // layer.group_size
-    row_bytes = blocks_per_row * 28
+    row_bytes = blocks_per_row * TQ1_G128_TOTAL_BYTES_PER_GROUP
     out = np.zeros((layer.out_features, layer.in_features), dtype=np.float32)
     for r in range(layer.out_features):
         ptr = ctypes.c_void_p(blocks.ctypes.data + r * row_bytes)
@@ -149,6 +136,8 @@ def cpp_gemv_tq1_g128(layer: "TernaryG128Linear", x_rot: "torch.Tensor") -> "tor
     """Run C++ q1moe_gemv_tq1_g128 on an already rotated 1D vector x_rot."""
     import numpy as np
     import torch
+
+    from q1moe.quant.ternary_g128 import pack_ternary_layer_bytes
 
     lib = load_q1moe_cpp_lib()
     blocks = pack_ternary_layer_bytes(layer)
@@ -176,6 +165,8 @@ def _gather_expert_blocks_and_signs(
 ) -> Tuple["np.ndarray", Optional["np.ndarray"], int]:
     import numpy as np
 
+    from q1moe.quant.ternary_g128 import pack_ternary_layer_bytes
+
     blocks_list = []
     signs_list = []
     block_size = 1
@@ -198,6 +189,8 @@ def cpp_moe_layer_forward(
     """Execute a full Q1MoESparseBlock via the compiled C++ q1moe_moe_forward_f32 kernel."""
     import numpy as np
     import torch
+
+    from q1moe.quant.ternary_g128 import pack_ternary_layer_bytes
 
     lib = load_q1moe_cpp_lib()
     orig_shape = x.shape

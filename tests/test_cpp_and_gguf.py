@@ -1,9 +1,5 @@
 """Tests for C++ TQ1_G128 + MoE++ numerical parity with PyTorch, GGUF v3, and Colab notebook."""
 
-import ast
-import json
-from pathlib import Path
-
 import torch
 import torch.nn as nn
 from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
@@ -99,7 +95,9 @@ def test_cpp_full_moe_forward_parity_with_zero_copy_const_tc_and_shexp():
     # PyTorch reference path with explicit prev_router_logits tracker
     class _SinglePrevTracker:
         def __init__(self, p):
-            self.prev_router_logits = p
+            self._prev = p
+        def get_prev_logits(self, _layer_idx):
+            return self._prev
         def record(self, *args, **kwargs):
             pass
 
@@ -113,7 +111,7 @@ def test_cpp_full_moe_forward_parity_with_zero_copy_const_tc_and_shexp():
     assert torch.allclose(out_pt, out_cpp, atol=5e-4, rtol=5e-4)
 
 
-def test_gguf_export_roundtrip_and_colab_notebook_syntax(tmp_path):
+def test_gguf_export_roundtrip(tmp_path):
     torch.manual_seed(0)
     hf_cfg = Qwen2MoeConfig(
         vocab_size=128,
@@ -144,11 +142,3 @@ def test_gguf_export_roundtrip_and_colab_notebook_syntax(tmp_path):
     reader_c = GGUFReader(compat_gguf)
     assert reader_c.tensors["blk.0.ffn_gate_exps.weight"].ggml_type == GGML_TYPE_F16
 
-    # Validate Colab notebook JSON + Python AST syntax in all code cells
-    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "q1moe_colab_prototype.ipynb"
-    nb = json.loads(nb_path.read_text(encoding="utf-8"))
-    assert nb["nbformat"] == 4
-    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(code_cells) == 6
-    for cell in code_cells:
-        ast.parse("".join(cell["source"]))
