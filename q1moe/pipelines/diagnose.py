@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gc
 import json
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -71,6 +72,11 @@ def _stop_reason(new_ids: Sequence[int], eos_ids: Sequence[int], max_new_tokens:
     if len(new_ids) >= max_new_tokens:
         return {"stop_reason": "max_new_tokens", "eos_position": None, "eos_token_id": None}
     return {"stop_reason": "other", "eos_position": None, "eos_token_id": None}
+
+
+def _sync(dev: torch.device) -> None:
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
 
 
 def _first_divergence(a: Sequence[int], b: Sequence[int]) -> Optional[int]:
@@ -185,10 +191,19 @@ def run_diagnosis(
             "max_new_tokens": max_new_tokens,
         }
         records, new_all, lp_this = [], [], []
+        gen_seconds = 0.0
         with torch.no_grad():
+            # Warm-up (CUDA context, kernels, allocator) so the first timed prompt is not penalized.
+            w = prompt_ids[0].to(dev)
+            model.generate(input_ids=w, attention_mask=torch.ones_like(w), **{**gen_kwargs, "max_new_tokens": 4})
             for p_i, ids in enumerate(prompt_ids):
                 ids_dev = ids.to(dev)
+                _sync(dev)
+                t0 = time.perf_counter()
                 out = model.generate(input_ids=ids_dev, attention_mask=torch.ones_like(ids_dev), **gen_kwargs)
+                _sync(dev)
+                dt = time.perf_counter() - t0
+                gen_seconds += dt
                 new_ids = out[0, ids.shape[1] :].tolist()
                 new_all.append(new_ids)
                 if name == order[0]:
@@ -204,14 +219,25 @@ def run_diagnosis(
                     "text": tok.decode(new_ids, skip_special_tokens=True),
                     **_stop_reason(new_ids, eos_ids, max_new_tokens),
                     **repetition_metrics([new_ids], eos_ids),
+                    "gen_seconds": dt,
+                    "tokens_per_sec": len(new_ids) / max(dt, 1e-9),
                 }
                 if name != order[0]:
                     rec["first_divergence_vs_reference"] = _first_divergence(ref_new[p_i], new_ids)
                     rec["first_divergence_vs_previous"] = _first_divergence(prev_new[p_i], new_ids)
                 records.append(rec)
 
+        n_new = sum(len(n) for n in new_all)
         entry: Dict[str, Any] = {
             "decoding": decoding,
+            # Batch-1 greedy generate() wall time incl. prefill, warm-up excluded, GPU synchronized.
+            "speed": {
+                "device": str(dev),
+                "dtype": str(next(model.parameters()).dtype).replace("torch.", ""),
+                "generated_tokens": n_new,
+                "gen_seconds": gen_seconds,
+                "tokens_per_sec": n_new / max(gen_seconds, 1e-9),
+            },
             "metrics": repetition_metrics(new_all, eos_ids),
             "stop_reasons": {r: sum(x["stop_reason"] == r for x in records) for r in ("eos", "max_new_tokens", "other")},
             "prompts": records,
@@ -261,5 +287,16 @@ def format_diagnosis(report: Dict[str, Any]) -> str:
             f"{fmt(ref, 'kl_mean', '.2e'):>9} {(str(min(divs)) if divs else '-'):>8}  "
             f"{e['decoding']['eos_tokens']} / {e['decoding']['repetition_penalty']}"
         )
+
+    speeds = {name: e["speed"] for name, e in report["backends"].items() if "speed" in e}
+    if speeds:
+        ref_tps = next(iter(speeds.values()))["tokens_per_sec"]
+        lines.append("speed (batch 1, greedy generate() incl. prefill, warm-up excluded):")
+        lines.append(f"{'backend':<10} {'device':<8} {'dtype':<9} {'tokens':>7} {'seconds':>8} {'tok/s':>8} {'x ref':>6}")
+        for name, s in speeds.items():
+            lines.append(
+                f"{name:<10} {s['device']:<8} {s['dtype']:<9} {s['generated_tokens']:>7} {s['gen_seconds']:>8.2f} "
+                f"{s['tokens_per_sec']:>8.2f} {s['tokens_per_sec'] / max(ref_tps, 1e-9):>6.2f}"
+            )
     lines += [f"[hint] {h}" for h in report["hints"]] or ["[hint] no parity or loop problem detected"]
     return "\n".join(lines)
