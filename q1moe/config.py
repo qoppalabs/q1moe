@@ -93,9 +93,11 @@ class AutoFeedbackConfig:
     skip_step_up: float = 0.05
     skip_step_down: float = 0.05
     min_entropy_ratio: float = 0.40
-    # Greedy-generate on held-out prompts each cycle (0 = off; needs a tokenizer). A cycle then also has to
-    # stay within these margins of cycle 0's loop metrics to pass the SLA / become the best cycle.
+    # Greedy-generate on held-out prompts each cycle (0 = off; needs a tokenizer). To pass the SLA a cycle must
+    # then stay under the absolute loop caps and within the margins of the first cycle that met them.
     gen_eval_max_new_tokens: int = 0
+    gen_max_repeat_4gram: float = 0.10
+    gen_max_repeat_span: float = 16.0
     gen_max_rep4_increase: float = 0.05
     gen_max_span_increase: float = 8.0
     gen_max_eos_rate_drop: float = 0.34

@@ -52,7 +52,8 @@ ids, stop reason and loop metrics, and scores each backend on the base model's o
 neighbours pins the step (hf→converted quantization, converted→gguf export, gguf→cpp runtime). If the base
 model already loops, it is a decoding/teacher issue, not compression. Pick backends with `--backends`
 (e.g. `converted,gguf,cpp` when the base model does not fit). Auto-Feedback runs the same loop metrics on
-held-out prompts every cycle (`--gen-eval-tokens`) and rejects cycles that loop more than cycle 0.
+held-out prompts every cycle (`--gen-eval-tokens`); cycles that loop (4-gram repeat above 10%, repeated span
+over 16 tokens) or regress from the first clean cycle fail the SLA and are not exported.
 
 ## Quickstart (GPU / TPU / NixOS)
 

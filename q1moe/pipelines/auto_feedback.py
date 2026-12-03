@@ -46,7 +46,7 @@ class CycleEvaluation:
     mean_target_skip: float
     sla_passed: bool
     # Held-out greedy generation (None when disabled); see repetition_metrics. gen_sla_passed compares
-    # them with cycle 0 and is part of sla_passed.
+    # them with the loop caps and the first clean cycle (generation_gate) and is part of sla_passed.
     gen_distinct_1: Optional[float] = None
     gen_distinct_2: Optional[float] = None
     gen_repeat_4gram: Optional[float] = None
@@ -114,9 +114,16 @@ def repetition_metrics(seqs: List[List[int]], eos_ids: Sequence[int]) -> Dict[st
 
 
 def generation_gate(metrics: Dict[str, float], reference: Optional["CycleEvaluation"], af_cfg: Any) -> bool:
-    """True unless generation got loopier or stopped less often than the reference (cycle 0) beyond the slack."""
-    if reference is None or reference.gen_repeat_4gram is None:
-        return True
+    """Absolute loop caps, plus no regression beyond the slack vs the reference (first cycle that met the caps).
+
+    Cycle 0 is the untrained conversion and can be fully degenerate, so it is not a usable baseline by itself.
+    """
+    within_caps = (
+        metrics["gen_repeat_4gram"] <= af_cfg.gen_max_repeat_4gram
+        and metrics["gen_max_repeat_span"] <= af_cfg.gen_max_repeat_span
+    )
+    if not within_caps or reference is None or reference.gen_repeat_4gram is None:
+        return within_caps
     checks = [
         metrics["gen_repeat_4gram"] <= reference.gen_repeat_4gram + af_cfg.gen_max_rep4_increase,
         metrics["gen_eos_rate"] >= (reference.gen_eos_rate or 0.0) - af_cfg.gen_max_eos_rate_drop,
@@ -229,7 +236,7 @@ class AutoFeedbackPipeline:
         mean_target_skip: float,
         reference: Optional[CycleEvaluation] = None,
     ) -> CycleEvaluation:
-        """reference: the cycle-0 evaluation the generation gate compares against (None = gate passes)."""
+        """reference: first earlier cycle whose generation met the loop caps (None = caps only)."""
         was_training = self.model.training
         self.model.eval()
         device = next(self.model.parameters()).device
@@ -351,6 +358,15 @@ class AutoFeedbackPipeline:
             if isinstance(mod, Q1MoESparseBlock) and key in snap:
                 mod.odp_threshold = float(snap[key])
 
+    def _accuracy_ok(self, ev: CycleEvaluation) -> bool:
+        """The SLA minus its skip floor: PPL, KL and the generation gate."""
+        af_cfg = self.cfg.auto_feedback
+        return (
+            ev.ppl_delta_pct <= af_cfg.max_ppl_delta_pct
+            and ev.mean_kl_div <= af_cfg.max_kl_div
+            and ev.gen_sla_passed is not False
+        )
+
     def _is_better(self, ev: CycleEvaluation, best: CycleEvaluation) -> bool:
         kl_limit = max(best.mean_kl_div * 1.15, self.cfg.auto_feedback.max_kl_div)
         if ev.sla_passed and ev.mean_kl_div <= kl_limit:
@@ -358,7 +374,14 @@ class AutoFeedbackPipeline:
                 ev.mean_zero_ratio >= best.mean_zero_ratio - 1e-4
                 and ev.val_ppl <= best.val_ppl * 1.02
             ) or ev.mean_zero_ratio > best.mean_zero_ratio + 0.03
-        return not best.sla_passed and ev.mean_kl_div < best.mean_kl_div
+        if best.sla_passed:
+            return False
+        # Neither meets the full SLA (often only the skip floor): a cycle within the accuracy limits beats one
+        # outside them, else lower KL. Plain lowest-KL once picked PPL +48% over +14% on Qwen1.5-MoE.
+        ev_ok, best_ok = self._accuracy_ok(ev), self._accuracy_ok(best)
+        if ev_ok != best_ok:
+            return ev_ok
+        return ev.mean_kl_div < best.mean_kl_div
 
     def run(
         self,
@@ -409,7 +432,7 @@ class AutoFeedbackPipeline:
                 accuracy_violated = (
                     prev.ppl_delta_pct > af_cfg.max_ppl_delta_pct
                     or prev.mean_kl_div > af_cfg.max_kl_div
-                    or prev.gen_sla_passed is False  # loopier generation than cycle 0: pull back toward the teacher
+                    or prev.gen_sla_passed is False  # looping or regressed generation: pull back toward the teacher
                 )
                 speed_headroom = (
                     prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
@@ -443,7 +466,7 @@ class AutoFeedbackPipeline:
                 cycle=c_idx,
                 action_taken=action,
                 mean_target_skip=sum(per_layer_targets) / max(len(per_layer_targets), 1),
-                reference=cycles[0] if cycles else None,
+                reference=next((c for c in cycles if c.gen_sla_passed), None),
             )
             cycles.append(ev)
             if verbose:
@@ -452,7 +475,7 @@ class AutoFeedbackPipeline:
                     f"PPL={ev.val_ppl:.3f} ({ev.ppl_delta_pct:+.2f}%) | KL={ev.mean_kl_div:.4f} | "
                     f"skip={ev.mean_zero_ratio * 100:.1f}% (k_eff={ev.effective_active_experts:.2f})"
                     + (
-                        f" | held-out gen [{'ok' if ev.gen_sla_passed else 'LOOPIER'}]: "
+                        f" | held-out gen [{'ok' if ev.gen_sla_passed else 'FAIL'}]: "
                         f"rep4={(ev.gen_repeat_4gram or 0) * 100:.1f}% d1={ev.gen_distinct_1 or 0:.2f} "
                         f"d2={ev.gen_distinct_2 or 0:.2f} run={ev.gen_max_token_run or 0:.0f} "
                         f"span={ev.gen_max_repeat_span or 0:.0f} eos={(ev.gen_eos_rate or 0) * 100:.0f}% "

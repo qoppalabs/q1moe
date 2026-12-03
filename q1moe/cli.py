@@ -540,7 +540,7 @@ def _cmd_bench(_args: argparse.Namespace) -> int:
 
 GEN_EVAL_HELP = (
     "Greedy tokens per held-out prompt for the per-cycle loop check (distinct-1/2, 4-gram repeat, max "
-    "token run / repeated span, EOS rate); cycles loopier than cycle 0 fail the SLA. 0 disables; skipped on TPU"
+    "token run / repeated span, EOS rate); looping or regressing cycles fail the SLA. 0 disables; skipped on TPU"
 )
 
 CALIB_JSONL_HELP = (
