@@ -401,6 +401,11 @@ def _load_gguf_for_inference(args: argparse.Namespace):
         if triton_available(dev):
             n = install_triton_moe_runtime(model)
             print(f"[q1moe] Fused Triton MoE kernels on {n} layer(s) (--no-fused to disable)", flush=True)
+            if n and not getattr(args, "no_cuda_graph", False):
+                from q1moe.export.graph_decode import install_cuda_graph_generate
+
+                if install_cuda_graph_generate(model) is not None:
+                    print("[q1moe] Static KV cache + CUDA-graph decode (--no-cuda-graph to disable)", flush=True)
     tok = AutoTokenizer.from_pretrained(args.hf_model or cfg.base_model_id)
     return model, tok, dev
 
@@ -627,7 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument(
         "--backends",
         default=None,
-        help="Comma list from hf,converted,gguf,triton,cpp (default: all with inputs given; triton on CUDA)",
+        help="Comma list from hf,converted,gguf,triton,graph,cpp (default: all with inputs given; triton/graph on CUDA)",
     )
     p_diag.add_argument("--prompts-file", default=None, help="One user prompt per line (default: held-out set)")
     p_diag.add_argument("--max-new-tokens", type=int, default=64)
@@ -659,6 +664,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--no-fused",
             action="store_true",
             help="CUDA: use the eager PyTorch expert path instead of the fused Triton TQ1 kernels",
+        )
+        p.add_argument(
+            "--no-cuda-graph",
+            action="store_true",
+            help="CUDA: decode with HF generate() instead of the static-cache CUDA-graph decoder",
         )
         if name == "chat":
             p.add_argument("--prompt", default=None, help="One-shot prompt (omit for interactive chat)")
