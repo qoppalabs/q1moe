@@ -39,6 +39,12 @@ and `generation_config.json` of the base model are downloaded from Hugging Face;
 offline use. Replies stop at the chat end-of-turn token and use the base model's repetition penalty; pass
 `--repetition-penalty 1.1` if a heavily compressed model starts looping.
 
+On CUDA, `chat` and `serve` run the routed experts through fused Triton kernels
+([`q1moe/quant/tq1_triton.py`](q1moe/quant/tq1_triton.py)) that read the packed trits directly instead of
+unpacking each expert to an FP16 matrix, with all experts of a layer in two launches (gate+up, down) and routing
+kept on the GPU (no host syncs). Up to 512 tokens per call; longer prefills, training and mixed-precision layers
+use the eager path. `--no-fused` turns it off.
+
 ## Diagnose looping or bad replies
 
 ```bash
@@ -47,11 +53,12 @@ q1moe diagnose --hf-model Qwen/Qwen1.5-MoE-A2.7B-Chat \
 ```
 
 Runs the same prompts with the same greedy decoding through the base HF model, the converted checkpoint, the
-GGUF Python loader and the C++ MoE kernel (CPU), one at a time. It logs eos ids, repetition penalty, generated
+GGUF Python loader, the fused Triton kernels (CUDA) and the C++ MoE kernel (CPU), one at a time. It logs eos ids, repetition penalty, generated
 ids, stop reason and loop metrics, and scores each backend on the base model's own replies: a large KL between
-neighbours pins the step (hf→converted quantization, converted→gguf export, gguf→cpp runtime). If the base
+neighbours pins the step (hf→converted quantization, converted→gguf export, gguf→triton / →cpp runtime). If the base
 model already loops, it is a decoding/teacher issue, not compression. A speed table reports batch-1 greedy
-tok/s per backend (warm-up excluded), split into time to first token (prefill) and the decode rate after it; compare `--backends hf,gguf` on the same GPU. Pick backends with `--backends`
+tok/s per backend (warm-up excluded), split into time to first token (prefill) and the decode rate after it; compare
+`--backends hf,gguf,triton` on the same GPU. Pick backends with `--backends`
 (e.g. `converted,gguf,cpp` when the base model does not fit). Auto-Feedback runs the same loop metrics on
 held-out prompts every cycle (`--gen-eval-tokens`); cycles that loop (4-gram repeat above 10%, repeated span
 over 16 tokens) or regress from the first clean cycle fail the SLA and are not exported.
