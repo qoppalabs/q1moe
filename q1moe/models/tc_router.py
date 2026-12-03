@@ -13,6 +13,9 @@ from q1moe.config import MoEPlusPlusConfig, TCMoEConfig, TernaryG128Config
 from q1moe.models.zero_experts import build_zero_computation_experts
 from q1moe.quant.ternary_g128 import TernaryG128Linear
 
+# ODP never prunes tokens whose router entropy is in this top fraction of the batch (C++ kernel mirrors it).
+ODP_PROTECT_TOP_FRACTION = 0.15
+
 
 def online_dynamic_pruning(
     topk_weights: torch.Tensor,
@@ -20,7 +23,7 @@ def online_dynamic_pruning(
     zero_expert_idx: int,
     odp_threshold: float,
     token_entropy: Optional[torch.Tensor] = None,
-    protect_top_fraction: float = 0.15,
+    protect_top_fraction: float = ODP_PROTECT_TOP_FRACTION,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """MC-MoE Online Dynamic Pruning: prune weak tail FFN slots on non-critical tokens."""
     if odp_threshold <= 0.0 or topk_weights.shape[-1] <= 1:

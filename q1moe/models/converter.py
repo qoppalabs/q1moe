@@ -64,6 +64,10 @@ class Q1MoERuntimeTracker:
         self._layer_logits[layer_idx] = detached
         self._router_outputs_by_layer[layer_idx] = router_out
 
+    def record_logits(self, layer_idx: int, logits: torch.Tensor) -> None:
+        """Gating-residual input only (C++ runtime path: no RouterOutput telemetry)."""
+        self._layer_logits.setdefault(layer_idx, logits.detach())
+
     def summary(self) -> Dict[str, float]:
         outs = self.router_outputs
         if not outs:
@@ -107,14 +111,20 @@ def attach_generation_config(model: nn.Module, *sources: Any) -> None:
     """
     from transformers import GenerationConfig
 
+    errors = []
     for src in sources:
         if src is None:
             continue
         try:
             model.generation_config = GenerationConfig.from_pretrained(str(src))
             return
-        except Exception:  # noqa: BLE001 - missing file / offline: keep the config-derived defaults
-            continue
+        except Exception as exc:  # noqa: BLE001 - missing file / offline: keep the config-derived defaults
+            errors.append(f"{src}: {type(exc).__name__}")
+    warnings.warn(
+        "No generation_config.json loaded; using config.json defaults (chat stop ids and repetition "
+        f"penalty may be missing). Tried: {errors or 'no sources'}",
+        stacklevel=2,
+    )
 
 
 def materialize_meta_buffers(model: nn.Module, hf_config: Any) -> None:
@@ -608,11 +618,17 @@ def match_saved_dense_projections(model: nn.Module, saved_keys: Iterable[str]) -
     """Swap ternary shells for dense nn.Linear wherever the saved state holds a dense weight.
 
     Mixed-precision conversion keeps protected experts dense, but loader shells start all-ternary.
+    Also allocates latent_weight shells for layers saved with live STE latents (ternary.ste_mode).
     """
     keys = set(saved_keys)
     for name, mod in list(model.named_modules()):
         if not isinstance(mod, TernaryG128Linear):
             continue
+        if f"{name}.latent_weight" in keys:
+            mod.latent_weight = nn.Parameter(
+                torch.empty((mod.out_features, mod.in_features), device="meta"), requires_grad=False
+            )
+            mod.ste_mode = True
         if f"{name}.weight" not in keys or f"{name}.packed_trits" in keys:
             continue
         parent_name, _, attr = name.rpartition(".")

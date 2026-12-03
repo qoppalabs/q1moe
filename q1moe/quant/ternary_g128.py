@@ -151,6 +151,11 @@ def _trit_lut(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
 
 def _unpack_trits_as(packed: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """Unpack [N_groups, 26] bytes into [N_groups, 128] trits of `dtype` with a single table gather."""
+    if packed.device.type == "xla":
+        # Elementwise base-3 decode: lowers to plain TPU vector ops (no gather), as before the LUT.
+        powers = torch.tensor([1, 3, 9, 27, 81], device=packed.device, dtype=torch.int32)
+        u5 = (packed.to(torch.int32).unsqueeze(-1) // powers) % 3
+        return (u5.reshape(packed.shape[0], TQ1_G128_PACKED_BYTES * 5)[:, :TQ1_G128_GROUP_SIZE] - 1).to(dtype)
     lut = _trit_lut(packed.device, dtype)
     trits = torch.index_select(lut, 0, packed.reshape(-1).to(torch.int32))
     return trits.reshape(packed.shape[0], TQ1_G128_PACKED_BYTES * 5)[:, :TQ1_G128_GROUP_SIZE]

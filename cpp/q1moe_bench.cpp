@@ -115,11 +115,14 @@ int main() {
         q1moe_moe_forward_f32(
             n_tokens, D, D_FF, E, K, 1, Z, zero_types, 1, 1,
             x_batch.data(), router_w.data(), router_b.data(),
-            nullptr, nullptr, 0.0f, 0.0f,
+            nullptr, nullptr, 0.0f,
+            /*odp_threshold=*/0.0f, /*odp_protect_quantile=*/0.85f,
             gate_exps.data(), up_exps.data(), down_exps.data(),
             nullptr, nullptr, nullptr, 128, 128,
+            /*expert_dense_slot=*/nullptr, nullptr, nullptr, nullptr,
             const_proj_w.data(), const_proj_b.data(), const_vec.data(),
-            0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            /*has_shared_expert=*/0, 0, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 128, 128,
+            nullptr, nullptr, nullptr, nullptr,
             out.data(), nullptr, &skipped
         );
         auto t1 = std::chrono::steady_clock::now();

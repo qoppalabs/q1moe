@@ -1,0 +1,265 @@
+"""Cross-backend generation diagnosis: isolate decoding, quantization, export and runtime-parity bugs.
+
+Runs the same prompts with the same greedy decoding through up to four backends, one at a time:
+  hf        - base HF model (teacher)          converted - converted PyTorch checkpoint
+  gguf      - q1moe_native GGUF, Python loader  cpp       - same GGUF, MoE blocks on the C++ kernel (CPU, F32)
+and logs the decoding config (eos ids, repetition penalty), generated ids, stop reason and loop metrics.
+Every backend is also scored on the reference backend's own token path (teacher forcing), so adjacent
+backends can be compared position by position: hf->converted = quantization, converted->gguf = export,
+gguf->cpp = runtime kernel.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import torch
+import torch.nn.functional as F
+
+from q1moe.pipelines.auto_feedback import repetition_metrics
+
+BACKENDS = ("hf", "converted", "gguf", "cpp")
+
+
+def _load_backend(name: str, hf_model: str, checkpoint: Optional[str], gguf: Optional[str], device: str):
+    from q1moe.device import resolve_device
+
+    if name == "cpp":  # the ctypes kernel runs on CPU in F32
+        from q1moe.export.ctypes_bridge import install_cpp_moe_runtime
+
+        if gguf:
+            from q1moe.export.gguf_loader import load_q1moe_gguf
+
+            model, _ = load_q1moe_gguf(gguf, device="cpu", hf_config=hf_model, dtype=torch.float32)
+        else:
+            from q1moe.models.converter import load_converted_q1moe_checkpoint
+
+            model, _ = load_converted_q1moe_checkpoint(checkpoint, device="cpu")
+            model = model.float()
+        install_cpp_moe_runtime(model)
+        return model.eval(), torch.device("cpu")
+
+    dev = resolve_device(device)
+    if name == "hf":
+        from transformers import AutoModelForCausalLM
+
+        dtype = torch.float16 if dev.type == "cuda" else torch.float32
+        model = AutoModelForCausalLM.from_pretrained(hf_model, torch_dtype=dtype).to(dev)
+    elif name == "converted":
+        from q1moe.models.converter import load_converted_q1moe_checkpoint
+
+        model, _ = load_converted_q1moe_checkpoint(checkpoint, device=str(dev))
+    elif name == "gguf":
+        from q1moe.export.gguf_loader import load_q1moe_gguf
+
+        # F32 on CPU so gguf->cpp isolates the kernel instead of bf16-vs-f32 rounding.
+        dtype = torch.float32 if dev.type == "cpu" else None
+        model, _ = load_q1moe_gguf(gguf, device=dev, hf_config=hf_model, dtype=dtype)
+    else:
+        raise ValueError(f"unknown backend {name!r}; choose from {BACKENDS}")
+    return model.eval(), dev
+
+
+def _stop_reason(new_ids: Sequence[int], eos_ids: Sequence[int], max_new_tokens: int) -> Dict[str, Any]:
+    eos = set(eos_ids)
+    pos = next((i for i, t in enumerate(new_ids) if t in eos), None)
+    if pos is not None:
+        return {"stop_reason": "eos", "eos_position": pos, "eos_token_id": int(new_ids[pos])}
+    if len(new_ids) >= max_new_tokens:
+        return {"stop_reason": "max_new_tokens", "eos_position": None, "eos_token_id": None}
+    return {"stop_reason": "other", "eos_position": None, "eos_token_id": None}
+
+
+def _first_divergence(a: Sequence[int], b: Sequence[int]) -> Optional[int]:
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return None if len(a) == len(b) else min(len(a), len(b))
+
+
+def _compare(lp_ref: torch.Tensor, lp: torch.Tensor) -> Dict[str, float]:
+    """KL(ref || other) and top-1 agreement over the scored positions."""
+    kl = (lp_ref.exp() * (lp_ref - lp)).sum(-1).clamp_min(0.0)  # float noise can dip below 0
+    return {
+        "kl_mean": float(kl.mean()),
+        "kl_max": float(kl.max()),
+        "top1_agree": float((lp_ref.argmax(-1) == lp.argmax(-1)).float().mean()),
+    }
+
+
+def _loops(s: Dict[str, float]) -> bool:
+    return s["gen_repeat_4gram"] > 0.2 or s["gen_max_repeat_span"] >= 16
+
+
+def _hints(summary: Dict[str, Dict[str, Any]], order: List[str], chat_end: Optional[int]) -> List[str]:
+    hints: List[str] = []
+    for name in order:
+        dec = summary[name]["decoding"]
+        if chat_end is not None and chat_end not in (dec["eos_token_id"] or []):
+            hints.append(f"{name}: end-of-turn token id {chat_end} is not in eos_token_id -> decoding config bug.")
+    if "hf" in summary and _loops(summary["hf"]["metrics"]):
+        hints.append("hf (base model) already loops with this decoding -> teacher/decoding issue, not quantization.")
+    prev = None
+    for name in order:
+        m, cmp = summary[name]["metrics"], summary[name].get("vs_previous")
+        if prev is not None and cmp is not None:
+            stage = {"converted": "quantization/conversion", "gguf": "GGUF export/loader", "cpp": "C++ runtime"}.get(
+                name, "this stage"
+            )
+            exact = name in {"gguf", "cpp"}  # should match the previous backend up to F16/F32 rounding
+            if exact and (cmp["kl_mean"] > 1e-2 or cmp["top1_agree"] < 0.98):
+                hints.append(
+                    f"{prev}->{name}: KL={cmp['kl_mean']:.4f}, top1={cmp['top1_agree']:.3f} -> {stage} parity bug."
+                )
+            if _loops(m) and not _loops(summary[prev]["metrics"]):
+                hints.append(f"{prev}->{name}: loops start at the {stage} step (KL={cmp['kl_mean']:.4f}).")
+        prev = name
+    return hints
+
+
+def run_diagnosis(
+    hf_model: str,
+    *,
+    checkpoint: Optional[str] = None,
+    gguf: Optional[str] = None,
+    backends: Optional[Sequence[str]] = None,
+    prompts: Optional[Sequence[str]] = None,
+    max_new_tokens: int = 64,
+    repetition_penalty: Optional[float] = None,
+    device: str = "auto",
+    out_path: Optional[str | Path] = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Run the prompts through each backend (loaded one at a time) and return/save the report."""
+    from transformers import AutoTokenizer
+
+    from q1moe.calib_data import HELDOUT_EVAL_PROMPTS
+    from q1moe.cli import _generation_kwargs
+
+    if backends is None:
+        backends = ["hf"] + (["converted"] if checkpoint else []) + (["gguf", "cpp"] if gguf else [])
+    order = [b for b in BACKENDS if b in backends]
+    for b in order:
+        if b == "converted" and not checkpoint:
+            raise ValueError("backend 'converted' needs --checkpoint")
+        if b == "gguf" and not gguf:
+            raise ValueError("backend 'gguf' needs --gguf")
+        if b == "cpp" and not (gguf or checkpoint):
+            raise ValueError("backend 'cpp' needs --gguf or --checkpoint")
+
+    tok = AutoTokenizer.from_pretrained(hf_model)
+    texts = list(prompts or HELDOUT_EVAL_PROMPTS)
+    prompt_ids = [
+        tok(
+            tok.apply_chat_template([{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True)
+            if getattr(tok, "chat_template", None)
+            else f"User: {p}\nAssistant:",
+            return_tensors="pt",
+        )["input_ids"]
+        for p in texts
+    ]
+    chat_end = tok.convert_tokens_to_ids("<|im_end|>") if "<|im_end|>" in tok.get_vocab() else None
+
+    report: Dict[str, Any] = {"hf_model": hf_model, "prompts": texts, "backends": {}}
+    ref_new: List[List[int]] = []  # reference backend's continuations (the forced token path)
+    lp_ref: List[torch.Tensor] = []
+    lp_prev: List[torch.Tensor] = []
+    prev_new: List[List[int]] = []
+
+    for name in order:
+        if verbose:
+            print(f"[q1moe] diagnose: loading backend '{name}' ...", flush=True)
+        model, dev = _load_backend(name, hf_model, checkpoint, gguf, device)
+        gen_kwargs = _generation_kwargs(model, tok, max_new_tokens, 0.0, repetition_penalty)
+        gen_cfg = getattr(model, "generation_config", None)
+        eos_ids = list(gen_kwargs.get("eos_token_id") or [])
+        decoding = {
+            "eos_token_id": eos_ids,
+            "eos_tokens": tok.convert_ids_to_tokens(eos_ids) if eos_ids else [],
+            "pad_token_id": gen_kwargs.get("pad_token_id"),
+            "repetition_penalty": gen_kwargs.get("repetition_penalty", getattr(gen_cfg, "repetition_penalty", None)),
+            "do_sample": False,
+            "max_new_tokens": max_new_tokens,
+        }
+        records, new_all, lp_this = [], [], []
+        with torch.no_grad():
+            for p_i, ids in enumerate(prompt_ids):
+                ids_dev = ids.to(dev)
+                out = model.generate(input_ids=ids_dev, attention_mask=torch.ones_like(ids_dev), **gen_kwargs)
+                new_ids = out[0, ids.shape[1] :].tolist()
+                new_all.append(new_ids)
+                if name == order[0]:
+                    ref_new.append(new_ids)
+                # Score on the reference path: next-token distributions at every continuation position.
+                forced = torch.cat([ids, torch.tensor([ref_new[p_i]], dtype=ids.dtype)], dim=1).to(dev)
+                logits = model(input_ids=forced, use_cache=False).logits[0].float().cpu()
+                start = ids.shape[1] - 1
+                lp_this.append(F.log_softmax(logits[start : max(forced.shape[1] - 1, start + 1)], dim=-1))
+                rec = {
+                    "prompt": texts[p_i],
+                    "generated_ids": new_ids,
+                    "text": tok.decode(new_ids, skip_special_tokens=True),
+                    **_stop_reason(new_ids, eos_ids, max_new_tokens),
+                    **repetition_metrics([new_ids], eos_ids),
+                }
+                if name != order[0]:
+                    rec["first_divergence_vs_reference"] = _first_divergence(ref_new[p_i], new_ids)
+                    rec["first_divergence_vs_previous"] = _first_divergence(prev_new[p_i], new_ids)
+                records.append(rec)
+
+        entry: Dict[str, Any] = {
+            "decoding": decoding,
+            "metrics": repetition_metrics(new_all, eos_ids),
+            "stop_reasons": {r: sum(x["stop_reason"] == r for x in records) for r in ("eos", "max_new_tokens", "other")},
+            "prompts": records,
+        }
+        if lp_ref:
+            entry["vs_reference"] = _compare(torch.cat(lp_ref), torch.cat(lp_this))
+            entry["vs_previous"] = _compare(torch.cat(lp_prev), torch.cat(lp_this))
+        else:
+            lp_ref = lp_this
+        report["backends"][name] = entry
+        lp_prev, prev_new = lp_this, new_all
+
+        del model
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    report["reference_backend"] = order[0]
+    report["hints"] = _hints(report["backends"], order, chat_end)
+    if out_path is not None:
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if verbose:
+        print(format_diagnosis(report), flush=True)
+    return report
+
+
+def format_diagnosis(report: Dict[str, Any]) -> str:
+    lines = [
+        (
+            f"{'backend':<10} {'rep4':>6} {'span':>5} {'run':>4} {'eos%':>5} {'len':>5} "
+            f"{'KL/prev':>9} {'top1/prev':>9} {'KL/ref':>9} {'div@ref':>8}  eos ids / rep. penalty"
+        )
+    ]
+
+    def fmt(cmp: Optional[Dict[str, float]], key: str, spec: str) -> str:
+        return format(cmp[key], spec) if cmp else "-"
+
+    for name, e in report["backends"].items():
+        m, prev, ref = e["metrics"], e.get("vs_previous"), e.get("vs_reference")
+        divs = [p.get("first_divergence_vs_reference") for p in e["prompts"]]
+        divs = [d for d in divs if d is not None]
+        lines.append(
+            f"{name:<10} {m['gen_repeat_4gram'] * 100:>5.1f}% {m['gen_max_repeat_span']:>5.0f} "
+            f"{m['gen_max_token_run']:>4.0f} {m['gen_eos_rate'] * 100:>4.0f}% {m['gen_mean_len']:>5.1f} "
+            f"{fmt(prev, 'kl_mean', '.2e'):>9} {fmt(prev, 'top1_agree', '.3f'):>9} "
+            f"{fmt(ref, 'kl_mean', '.2e'):>9} {(str(min(divs)) if divs else '-'):>8}  "
+            f"{e['decoding']['eos_tokens']} / {e['decoding']['repetition_penalty']}"
+        )
+    lines += [f"[hint] {h}" for h in report["hints"]] or ["[hint] no parity or loop problem detected"]
+    return "\n".join(lines)

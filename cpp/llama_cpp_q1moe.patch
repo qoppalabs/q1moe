@@ -29,5 +29,14 @@
      * q1moe.zero_expert_types
      * q1moe.tc_moe_enabled
      * q1moe.gating_residuals
-   - Call q1moe_moe_forward_f32 / ggml_hadamard_g128 on MoE FFN inputs and
+     * q1moe.norm_topk_prob (renormalize the selected top-k weights)
+     * q1moe.odp_thresholds (float array, one per block; 0.0 = no pruning)
+   - Call q1moe_moe_forward_f32 / ggml_hadamard_g128 on MoE FFN inputs, passing
+     q1moe.odp_thresholds[il] as odp_threshold for block il, and
      apply Zero/Copy/Constant + TC-MoE {-1, 0, +1} algebraic merging.
+   - Mixed-precision layers: blk.N.q1moe_dense_expert_ids (I32) lists protected
+     experts. Their slots in the TQ1_G128 ffn_*_exps stacks are zero blocks; their
+     weights are in blk.N.q1moe_ffn_{gate,up,down}_exps_dense.weight (F16,
+     [n_dense, out, in], same order as the ids). Route those ids to the F16 stacks.
+   - A ffn_*_exps stack stored entirely as F16 is dense: use the regular F16
+     mul_mat_id path, not the TQ1_G128 kernels.

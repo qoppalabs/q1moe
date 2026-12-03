@@ -5,7 +5,8 @@ from __future__ import annotations
 import ctypes
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Tuple
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 if TYPE_CHECKING:
     import numpy as np
@@ -26,9 +27,10 @@ def _find_lib_path() -> Optional[Path]:
 
 
 def ensure_cpp_built() -> Path:
-    """Compile libq1moe_ggml.so via CMake if not already built."""
+    """Compile libq1moe_ggml.so via CMake if missing or older than the C++ sources (the ABI changes)."""
     lib_path = _find_lib_path()
-    if lib_path is not None:
+    sources = (_CPP_DIR / "q1moe_ggml.cpp", _CPP_DIR / "q1moe_ggml.h", _CPP_DIR / "CMakeLists.txt")
+    if lib_path is not None and lib_path.stat().st_mtime >= max(s.stat().st_mtime for s in sources):
         return lib_path
     _BUILD_DIR.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -69,14 +71,19 @@ def load_q1moe_cpp_lib() -> ctypes.CDLL:
     lib.q1moe_gemv_tq1_g128.argtypes = [ctypes.c_int, ctypes.c_int, c_void_p, c_f32_p, c_f32_p, c_f32_p]
     lib.q1moe_gemv_tq1_g128.restype = None
 
+    c_int, c_float = ctypes.c_int, ctypes.c_float
     lib.q1moe_moe_forward_f32.argtypes = [
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, c_i32_p, ctypes.c_int, ctypes.c_int,
-        c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_f32_p, ctypes.c_float, ctypes.c_float,
-        c_void_p, c_void_p, c_void_p, c_f32_p, c_f32_p, c_f32_p, ctypes.c_int, ctypes.c_int,
-        c_f32_p, c_f32_p, c_f32_p,
-        ctypes.c_int, ctypes.c_int, c_void_p, c_void_p, c_void_p, c_f32_p, c_f32_p, c_f32_p, c_f32_p,
-        c_f32_p, c_f32_p, c_i64_p,
+        c_int, c_int, c_int, c_int, c_int, c_int,  # n_tokens .. norm_topk_prob
+        c_int, c_i32_p, c_int, c_int,  # num_zero_experts, zero_types, tc_enabled, merge_opposite_signs
+        c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_float,  # x, router w/b, prev logits, gate residual
+        c_float, c_float,  # odp_threshold, odp_protect_quantile
+        c_void_p, c_void_p, c_void_p, c_f32_p, c_f32_p, c_f32_p, c_int, c_int,  # TQ1 experts, signs, blocks
+        c_i32_p, c_f32_p, c_f32_p, c_f32_p,  # expert_dense_slot, dense gate/up/down
+        c_f32_p, c_f32_p, c_f32_p,  # constant experts
+        c_int, c_int, c_int,  # has_shared_expert, shexp_inter_size, shexp_dense
+        c_void_p, c_void_p, c_void_p, c_f32_p, c_f32_p, c_f32_p, c_int, c_int,  # TQ1 shexp, signs, blocks
+        c_f32_p, c_f32_p, c_f32_p, c_f32_p,  # dense shexp gate/up/down, shexp gate_inp
+        c_f32_p, c_f32_p, c_i64_p,  # out, out_router_logits, out_skipped
     ]
     lib.q1moe_moe_forward_f32.restype = None
 
@@ -159,154 +166,286 @@ def cpp_gemv_tq1_g128(layer: "TernaryG128Linear", x_rot: "torch.Tensor") -> "tor
     return torch.from_numpy(out)
 
 
-def _gather_expert_blocks_and_signs(
-    experts: "torch.nn.ModuleList",
-    proj_name: str,
-) -> Tuple["np.ndarray", Optional["np.ndarray"], int]:
+_PROJS = ("gate_proj", "up_proj", "down_proj")
+
+
+@dataclass
+class CppMoEPack:
+    """Kernel-ready numpy copy of one Q1MoESparseBlock (rebuild after its weights change)."""
+
+    moe_inter: int
+    bs_in: int
+    bs_inter: int
+    tq1: Dict[str, Optional["np.ndarray"]]  # proj -> uint8 [E * groups, 28]; dense experts' slots are zero blocks
+    signs: Dict[str, Optional["np.ndarray"]]  # proj -> f32 [E, in]
+    dense_slot: "np.ndarray"  # int32 [E]: -1 = TQ1, k = row in dense stacks
+    dense: Dict[str, Optional["np.ndarray"]]  # proj -> f32 [n_dense, out, in]
+    z_types: "np.ndarray"
+    const_w: Optional["np.ndarray"]
+    const_b: Optional["np.ndarray"]
+    const_v: Optional["np.ndarray"]
+    router_w: "np.ndarray"
+    router_b: "np.ndarray"
+    res_proj: Optional["np.ndarray"]
+    res_beta: float
+    sh_inter: int
+    sh_dense: int
+    sh_bs_in: int
+    sh_bs_inter: int
+    sh_tq1: Dict[str, Optional["np.ndarray"]]
+    sh_signs: Dict[str, Optional["np.ndarray"]]
+    sh_dense_w: Dict[str, Optional["np.ndarray"]]
+    sh_gate_inp: Optional["np.ndarray"]
+
+
+def _f32(t: Optional["torch.Tensor"]) -> Optional["np.ndarray"]:
     import numpy as np
 
-    from q1moe.quant.ternary_g128 import pack_ternary_layer_bytes
+    if t is None:
+        return None
+    return np.ascontiguousarray(t.detach().cpu().float().numpy(), dtype=np.float32)
 
-    blocks_list = []
-    signs_list = []
-    block_size = 1
+
+def _dense_f32(lin: "torch.nn.Module") -> "np.ndarray":
+    """F32 weight in the original (unrotated) basis for a dense or ternary projection."""
+    import torch
+
+    from q1moe.quant.hadamard import apply_inverse_orthogonal_rotation
+    from q1moe.quant.ternary_g128 import TernaryG128Linear
+
+    if getattr(lin, "bias", None) is not None:
+        raise NotImplementedError(f"C++ MoE kernel has no expert biases ({type(lin).__name__} has one).")
+    if isinstance(lin, TernaryG128Linear):
+        w = lin.dequantize_weight_rot(dtype=torch.float32)
+        if lin.hadamard_rotation:
+            w = apply_inverse_orthogonal_rotation(w, lin.signs, block_size=lin.block_size)
+        return _f32(w)
+    return _f32(lin.weight)
+
+
+def _check_silu(module: "torch.nn.Module") -> None:
+    act = getattr(module, "act_fn", None)  # HF MLPs; SwiGLUBundleExpert always uses SiLU
+    if act is not None and type(act).__name__ not in {"SiLU", "SiLUActivation"}:
+        raise NotImplementedError(f"C++ MoE kernel implements SwiGLU only; got activation {type(act).__name__}.")
+
+
+def _zero_tq1_blocks(num_groups: int) -> "np.ndarray":
+    import numpy as np
+
+    from q1moe.quant.ternary_g128 import TQ1_G128_TOTAL_BYTES_PER_GROUP
+
+    blocks = np.full((num_groups, TQ1_G128_TOTAL_BYTES_PER_GROUP), 121, dtype=np.uint8)  # all trits 0
+    blocks[:, :2] = 0  # fp16 scale 0
+    return blocks
+
+
+def prepare_cpp_moe_block(block: "Q1MoESparseBlock") -> CppMoEPack:
+    """Pack a block for q1moe_moe_forward_f32 (ternary or dense experts, ternary or dense shared expert)."""
+    import numpy as np
+
+    from q1moe.quant.ternary_g128 import TernaryG128Linear, pack_ternary_layer_bytes
+
+    experts = list(block.experts)
     for exp in experts:
-        lin = getattr(exp, proj_name)
-        block_size = lin.block_size
-        blocks_list.append(pack_ternary_layer_bytes(lin))
-        if lin.signs is not None:
-            signs_list.append(lin.signs.detach().cpu().float().numpy())
-    blocks_np = np.ascontiguousarray(np.concatenate(blocks_list, axis=0), dtype=np.uint8)
-    signs_np = np.ascontiguousarray(np.stack(signs_list, axis=0), dtype=np.float32) if signs_list else None
-    return blocks_np, signs_np, block_size
+        _check_silu(exp)
+    is_tq1 = [all(isinstance(getattr(exp, p), TernaryG128Linear) for p in _PROJS) for exp in experts]
+    ref = next((exp for exp, ok in zip(experts, is_tq1) if ok), None)
+    dense_ids = [i for i, ok in enumerate(is_tq1) if not ok]
+
+    tq1: Dict[str, Optional[np.ndarray]] = {}
+    signs: Dict[str, Optional[np.ndarray]] = {}
+    for p in _PROJS:
+        if ref is None:
+            tq1[p] = signs[p] = None
+            continue
+        lin_ref = getattr(ref, p)
+        zero = _zero_tq1_blocks(lin_ref.num_groups)
+        tq1[p] = np.ascontiguousarray(
+            np.concatenate([pack_ternary_layer_bytes(getattr(exp, p)) if ok else zero for exp, ok in zip(experts, is_tq1)])
+        )
+        if lin_ref.signs is None:
+            signs[p] = None
+        else:
+            ones = np.ones(lin_ref.in_features, dtype=np.float32)
+            signs[p] = np.ascontiguousarray(
+                np.stack([_f32(getattr(exp, p).signs) if ok else ones for exp, ok in zip(experts, is_tq1)])
+            )
+    dense_slot = np.full(len(experts), -1, dtype=np.int32)
+    dense_slot[dense_ids] = np.arange(len(dense_ids), dtype=np.int32)
+    dense = {
+        p: np.ascontiguousarray(np.stack([_dense_f32(getattr(experts[i], p)) for i in dense_ids])) if dense_ids else None
+        for p in _PROJS
+    }
+
+    type_map = {"zero": 0, "copy": 1, "constant": 2}
+    consts = [z for z in block.zero_experts if getattr(z, "expert_type", "") == "constant"]
+    router = block.gate
+
+    sh = block.shared_expert
+    sh_tq1: Dict[str, Optional[np.ndarray]] = {p: None for p in _PROJS}
+    sh_signs: Dict[str, Optional[np.ndarray]] = {p: None for p in _PROJS}
+    sh_dense_w: Dict[str, Optional[np.ndarray]] = {p: None for p in _PROJS}
+    sh_inter = sh_dense = 0
+    sh_bs_in = sh_bs_inter = 1
+    if sh is not None:
+        _check_silu(sh)
+        sh_inter = int(sh.gate_proj.out_features)
+        if all(isinstance(getattr(sh, p), TernaryG128Linear) for p in _PROJS):
+            for p in _PROJS:
+                sh_tq1[p] = pack_ternary_layer_bytes(getattr(sh, p))
+                sh_signs[p] = _f32(getattr(sh, p).signs)
+            sh_bs_in, sh_bs_inter = sh.gate_proj.block_size, sh.down_proj.block_size
+        else:
+            sh_dense = 1
+            sh_dense_w = {p: _dense_f32(getattr(sh, p)) for p in _PROJS}
+
+    return CppMoEPack(
+        moe_inter=int(experts[0].gate_proj.out_features),
+        bs_in=ref.gate_proj.block_size if ref is not None else 1,
+        bs_inter=ref.down_proj.block_size if ref is not None else 1,
+        tq1=tq1,
+        signs=signs,
+        dense_slot=dense_slot,
+        dense=dense,
+        z_types=np.ascontiguousarray([type_map[t] for t in block.zero_expert_types], dtype=np.int32),
+        const_w=np.ascontiguousarray(np.stack([_f32(c.proj.weight) for c in consts])) if consts else None,
+        const_b=np.ascontiguousarray(np.stack([_f32(c.proj.bias) for c in consts])) if consts else None,
+        const_v=np.ascontiguousarray(np.stack([_f32(c.const_vec) for c in consts])) if consts else None,
+        router_w=_f32(router.weight),
+        router_b=_f32(router.bias),
+        res_proj=_f32(router.gate_res_proj.weight) if router.gate_res_proj is not None else None,
+        res_beta=float(router.gate_res_beta.item()) if router.gate_res_beta is not None else 0.0,
+        sh_inter=sh_inter,
+        sh_dense=sh_dense,
+        sh_bs_in=sh_bs_in,
+        sh_bs_inter=sh_bs_inter,
+        sh_tq1=sh_tq1,
+        sh_signs=sh_signs,
+        sh_dense_w=sh_dense_w,
+        sh_gate_inp=_f32(block.shared_expert_gate.weight.reshape(-1)) if block.shared_expert_gate is not None else None,
+    )
 
 
 def cpp_moe_layer_forward(
     block: "Q1MoESparseBlock",
     x: "torch.Tensor",
     prev_router_logits: Optional["torch.Tensor"] = None,
+    pack: Optional[CppMoEPack] = None,
 ) -> Tuple["torch.Tensor", "torch.Tensor", int]:
-    """Execute a full Q1MoESparseBlock via the compiled C++ q1moe_moe_forward_f32 kernel."""
+    """Execute a full Q1MoESparseBlock (eval semantics) via the compiled C++ q1moe_moe_forward_f32 kernel."""
     import numpy as np
     import torch
 
-    from q1moe.quant.ternary_g128 import pack_ternary_layer_bytes
+    from q1moe.models.tc_router import ODP_PROTECT_TOP_FRACTION
 
     lib = load_q1moe_cpp_lib()
-    orig_shape = x.shape
-    x_flat = np.ascontiguousarray(x.detach().cpu().float().reshape(-1, block.hidden_size).numpy(), dtype=np.float32)
-    n_tokens, hidden_size = x_flat.shape
-    moe_inter_size = block.experts[0].gate_proj.out_features
-
-    gate_blocks, gate_signs, bs_in = _gather_expert_blocks_and_signs(block.experts, "gate_proj")
-    up_blocks, up_signs, _ = _gather_expert_blocks_and_signs(block.experts, "up_proj")
-    down_blocks, down_signs, bs_inter = _gather_expert_blocks_and_signs(block.experts, "down_proj")
-
-    type_map = {"zero": 0, "copy": 1, "constant": 2}
-    z_types = np.ascontiguousarray([type_map[t] for t in block.zero_expert_types], dtype=np.int32)
-
-    const_w_list, const_b_list, const_v_list = [], [], []
-    for ze in block.zero_experts:
-        if getattr(ze, "expert_type", "") == "constant":
-            const_w_list.append(ze.proj.weight.detach().cpu().float().numpy())
-            const_b_list.append(ze.proj.bias.detach().cpu().float().numpy())
-            const_v_list.append(ze.const_vec.detach().cpu().float().numpy())
-    const_w = np.ascontiguousarray(np.stack(const_w_list, axis=0), dtype=np.float32) if const_w_list else None
-    const_b = np.ascontiguousarray(np.stack(const_b_list, axis=0), dtype=np.float32) if const_b_list else None
-    const_v = np.ascontiguousarray(np.stack(const_v_list, axis=0), dtype=np.float32) if const_v_list else None
-
+    pk = pack if pack is not None else prepare_cpp_moe_block(block)
     router = block.gate
-    r_w = np.ascontiguousarray(router.weight.detach().cpu().float().numpy(), dtype=np.float32)
-    r_b = np.ascontiguousarray(router.bias.detach().cpu().float().numpy(), dtype=np.float32)
-    prev_np = (
-        np.ascontiguousarray(prev_router_logits.detach().cpu().float().numpy(), dtype=np.float32)
-        if prev_router_logits is not None
-        else None
-    )
-    res_proj_np = (
-        np.ascontiguousarray(router.gate_res_proj.weight.detach().cpu().float().numpy(), dtype=np.float32)
-        if router.gate_res_proj is not None
-        else None
-    )
-    res_beta = float(router.gate_res_beta.item()) if router.gate_res_beta is not None else 0.0
-
-    has_sh = 1 if block.shared_expert is not None else 0
-    sh_inter = block.shared_expert.gate_proj.out_features if has_sh else 0
-    sh_g = pack_ternary_layer_bytes(block.shared_expert.gate_proj) if has_sh else None
-    sh_u = pack_ternary_layer_bytes(block.shared_expert.up_proj) if has_sh else None
-    sh_d = pack_ternary_layer_bytes(block.shared_expert.down_proj) if has_sh else None
-    sh_gs = (
-        np.ascontiguousarray(block.shared_expert.gate_proj.signs.detach().cpu().float().numpy(), dtype=np.float32)
-        if has_sh and block.shared_expert.gate_proj.signs is not None
-        else None
-    )
-    sh_us = (
-        np.ascontiguousarray(block.shared_expert.up_proj.signs.detach().cpu().float().numpy(), dtype=np.float32)
-        if has_sh and block.shared_expert.up_proj.signs is not None
-        else None
-    )
-    sh_ds = (
-        np.ascontiguousarray(block.shared_expert.down_proj.signs.detach().cpu().float().numpy(), dtype=np.float32)
-        if has_sh and block.shared_expert.down_proj.signs is not None
-        else None
-    )
-    sh_gate_inp = (
-        np.ascontiguousarray(block.shared_expert_gate.weight.detach().cpu().float().reshape(-1).numpy(), dtype=np.float32)
-        if block.shared_expert_gate is not None
-        else None
-    )
+    orig_shape = x.shape
+    x_flat = _f32(x.reshape(-1, block.hidden_size))
+    n_tokens, hidden_size = x_flat.shape
+    prev_np = _f32(prev_router_logits) if (prev_router_logits is not None and pk.res_proj is not None) else None
+    # Same gates as HeteroTernaryRouter: ODP only in eval mode; quantile q as torch.quantile receives it.
+    odp = float(block.odp_threshold) if not router.training else 0.0
+    protect_q = max(0.0, min(1.0, 1.0 - ODP_PROTECT_TOP_FRACTION)) if ODP_PROTECT_TOP_FRACTION > 0.0 else 1.0
 
     out_np = np.zeros((n_tokens, hidden_size), dtype=np.float32)
     out_r_np = np.zeros((n_tokens, router.total_choices), dtype=np.float32)
     skipped_c = ctypes.c_int64(0)
 
-    def _f32_p(arr: Optional[np.ndarray]):
+    def f32p(arr: Optional["np.ndarray"]):
         return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if arr is not None else None
 
-    def _void_p(arr: Optional[np.ndarray]):
+    def i32p(arr: Optional["np.ndarray"]):
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if arr is not None and arr.size > 0 else None
+
+    def voidp(arr: Optional["np.ndarray"]):
         return ctypes.c_void_p(arr.ctypes.data) if arr is not None else None
 
     lib.q1moe_moe_forward_f32(
         n_tokens,
         hidden_size,
-        moe_inter_size,
+        pk.moe_inter,
         router.num_ffn_experts,
         router.top_k,
         1 if router.norm_topk_prob else 0,
         router.num_zero_experts,
-        z_types.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if z_types.size > 0 else None,
+        i32p(pk.z_types),
         1 if router.tc_enabled else 0,
         1 if block.merge_opposite_signs else 0,
-        _f32_p(x_flat),
-        _f32_p(r_w),
-        _f32_p(r_b),
-        _f32_p(prev_np),
-        _f32_p(res_proj_np),
-        res_beta,
-        float(block.odp_threshold),
-        _void_p(gate_blocks),
-        _void_p(up_blocks),
-        _void_p(down_blocks),
-        _f32_p(gate_signs),
-        _f32_p(up_signs),
-        _f32_p(down_signs),
-        bs_in,
-        bs_inter,
-        _f32_p(const_w),
-        _f32_p(const_b),
-        _f32_p(const_v),
-        has_sh,
-        sh_inter,
-        _void_p(sh_g),
-        _void_p(sh_u),
-        _void_p(sh_d),
-        _f32_p(sh_gs),
-        _f32_p(sh_us),
-        _f32_p(sh_ds),
-        _f32_p(sh_gate_inp),
-        _f32_p(out_np),
-        _f32_p(out_r_np),
+        f32p(x_flat),
+        f32p(pk.router_w),
+        f32p(pk.router_b),
+        f32p(prev_np),
+        f32p(pk.res_proj),
+        pk.res_beta,
+        odp,
+        protect_q,
+        voidp(pk.tq1["gate_proj"]),
+        voidp(pk.tq1["up_proj"]),
+        voidp(pk.tq1["down_proj"]),
+        f32p(pk.signs["gate_proj"]),
+        f32p(pk.signs["up_proj"]),
+        f32p(pk.signs["down_proj"]),
+        pk.bs_in,
+        pk.bs_inter,
+        i32p(pk.dense_slot),
+        f32p(pk.dense["gate_proj"]),
+        f32p(pk.dense["up_proj"]),
+        f32p(pk.dense["down_proj"]),
+        f32p(pk.const_w),
+        f32p(pk.const_b),
+        f32p(pk.const_v),
+        1 if pk.sh_inter > 0 else 0,
+        pk.sh_inter,
+        pk.sh_dense,
+        voidp(pk.sh_tq1["gate_proj"]),
+        voidp(pk.sh_tq1["up_proj"]),
+        voidp(pk.sh_tq1["down_proj"]),
+        f32p(pk.sh_signs["gate_proj"]),
+        f32p(pk.sh_signs["up_proj"]),
+        f32p(pk.sh_signs["down_proj"]),
+        pk.sh_bs_in,
+        pk.sh_bs_inter,
+        f32p(pk.sh_dense_w["gate_proj"]),
+        f32p(pk.sh_dense_w["up_proj"]),
+        f32p(pk.sh_dense_w["down_proj"]),
+        f32p(pk.sh_gate_inp),
+        f32p(out_np),
+        f32p(out_r_np),
         ctypes.byref(skipped_c),
     )
 
-    return torch.from_numpy(out_np).reshape(orig_shape), torch.from_numpy(out_r_np), int(skipped_c.value)
+    out = torch.from_numpy(out_np).reshape(orig_shape)
+    return out, torch.from_numpy(out_r_np), int(skipped_c.value)
+
+
+def install_cpp_moe_runtime(model: "torch.nn.Module") -> int:
+    """Route every Q1MoESparseBlock of a CPU eval model through the C++ kernel (weights are packed once).
+
+    The rest of the model (attention, norms, embeddings) stays in PyTorch. Returns the number of blocks.
+    """
+    import types
+
+    from q1moe.models.tc_router import Q1MoESparseBlock
+
+    def _cpp_forward(self, hidden_states):
+        tracker = self._runtime_tracker
+        prev = tracker.get_prev_logits(self.layer_idx) if tracker is not None else None
+        x_flat = hidden_states.reshape(-1, self.hidden_size)
+        if prev is not None and prev.shape[0] != x_flat.shape[0]:
+            prev = None
+        out, logits, skipped = cpp_moe_layer_forward(self, x_flat, prev_router_logits=prev, pack=self._q1moe_cpp_pack)
+        self.last_zero_slots_skipped = skipped
+        if tracker is not None:
+            tracker.record_logits(self.layer_idx, logits)
+        out = out.to(hidden_states.dtype).reshape(hidden_states.shape)
+        return (out, logits) if self.return_tuple else out
+
+    n = 0
+    for mod in model.modules():
+        if isinstance(mod, Q1MoESparseBlock):
+            mod._q1moe_cpp_pack = prepare_cpp_moe_block(mod)
+            mod.forward = types.MethodType(_cpp_forward, mod)
+            n += 1
+    return n

@@ -44,6 +44,15 @@ def _generation_kwargs(model, tok, max_new_tokens: int, temperature: float, repe
     return kwargs
 
 
+def _gen_eval_tokenizer(model_id: str, max_new_tokens: int):
+    """Tokenizer for Auto-Feedback's held-out generation check, or None when it is disabled."""
+    if max_new_tokens <= 0:
+        return None
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(model_id)
+
+
 def _run_unseen_sanity_check(model_id: str, model, device, max_new_tokens: int = 80) -> str:
     import torch
     from transformers import AutoTokenizer
@@ -211,7 +220,8 @@ def _cmd_auto_feedback(args: argparse.Namespace) -> int:
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device=args.device)
     _enable_gradient_checkpointing(model, cfg)
     cache = TeacherDistillationCache.load(args.cache)
-    af = AutoFeedbackPipeline(model, cfg)
+    cfg.auto_feedback.gen_eval_max_new_tokens = args.gen_eval_tokens
+    af = AutoFeedbackPipeline(model, cfg, tokenizer=_gen_eval_tokenizer(cfg.base_model_id, args.gen_eval_tokens))
     if args.cycles is not None:
         cfg.auto_feedback.max_cycles = args.cycles
     report = af.run(cache, steps_per_cycle=args.steps_per_cycle, checkpoint_path=path, resume=args.resume_training)
@@ -288,6 +298,13 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
 
     if (not args.force_reconvert) and (init_dir / "q1moe_model.pt").exists() and cache_path.exists():
         print(f"[q1moe] Stage 1/3: Resuming from existing checkpoint {init_dir} and {cache_path}...", flush=True)
+        if args.calib_jsonl:
+            print(
+                f"[q1moe] warning: --calib-jsonl ignored; reusing {cache_path}. "
+                "Pass --force-reconvert to rebuild the teacher cache with it.",
+                file=sys.stderr,
+                flush=True,
+            )
         model, loaded_cfg = load_converted_q1moe_checkpoint(init_dir, device="cpu")
         cfg = loaded_cfg
         cfg.retro_train.gradient_checkpointing = not xla_mode
@@ -317,7 +334,8 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
 
     print("[q1moe] Stage 2/3: Running Auto-Feedback + Retro-Training...", flush=True)
     model = model.to(target_dev)
-    af = AutoFeedbackPipeline(model, cfg)
+    cfg.auto_feedback.gen_eval_max_new_tokens = args.gen_eval_tokens
+    af = AutoFeedbackPipeline(model, cfg, tokenizer=_gen_eval_tokenizer(args.model, args.gen_eval_tokens))
     af_report = af.run(cache=cache, steps_per_cycle=args.steps_per_cycle)
     af_report.save_json(tuned_dir / "auto_feedback_report.json")
     save_converted_q1moe_checkpoint(model, cfg, tuned_dir)
@@ -489,6 +507,26 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_diagnose(args: argparse.Namespace) -> int:
+    from q1moe.pipelines.diagnose import run_diagnosis
+
+    prompts = None
+    if args.prompts_file:
+        prompts = [ln.strip() for ln in Path(args.prompts_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    run_diagnosis(
+        args.hf_model,
+        checkpoint=args.checkpoint,
+        gguf=args.gguf,
+        backends=args.backends.split(",") if args.backends else None,
+        prompts=prompts,
+        max_new_tokens=args.max_new_tokens,
+        repetition_penalty=args.repetition_penalty,
+        device=args.device,
+        out_path=args.out,
+    )
+    return 0
+
+
 def _cmd_bench(_args: argparse.Namespace) -> int:
     from q1moe.export.ctypes_bridge import ensure_cpp_built
 
@@ -499,6 +537,11 @@ def _cmd_bench(_args: argparse.Namespace) -> int:
     res = subprocess.run([str(bench_bin)], check=False)
     return int(res.returncode)
 
+
+GEN_EVAL_HELP = (
+    "Greedy tokens per held-out prompt for the per-cycle loop check (distinct-1/2, 4-gram repeat, max "
+    "token run / repeated span, EOS rate); cycles loopier than cycle 0 fail the SLA. 0 disables; skipped on TPU"
+)
 
 CALIB_JSONL_HELP = (
     'Extra calibration/distillation chats, one {"messages": [{"role": ..., "content": ...}]} per line '
@@ -544,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_af.add_argument("--steps-per-cycle", type=int, default=None)
     p_af.add_argument("--resume-training", action="store_true", help="Resume from --out/auto_feedback_state.pt")
     p_af.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
+    p_af.add_argument("--gen-eval-tokens", type=int, default=64, help=GEN_EVAL_HELP)
     p_af.set_defaults(func=_cmd_auto_feedback)
 
     p_gguf = sub.add_parser("export-gguf", help="Export converted checkpoint to GGUF v3")
@@ -562,9 +606,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--steps-per-cycle", type=int, default=25)
     p_all.add_argument("--mode", choices=["q1moe_native", "stock_compat"], default="q1moe_native")
     p_all.add_argument("--calib-jsonl", default=None, help=CALIB_JSONL_HELP)
+    p_all.add_argument("--gen-eval-tokens", type=int, default=64, help=GEN_EVAL_HELP)
     p_all.add_argument("--keep-shards", action="store_true")
     p_all.add_argument("--force-reconvert", action="store_true")
     p_all.set_defaults(func=_cmd_run_all)
+
+    p_diag = sub.add_parser(
+        "diagnose",
+        help="Same prompts through base HF / converted / GGUF / C++ backends: loops, stop reasons, parity",
+    )
+    p_diag.add_argument("--hf-model", required=True, help="Base model id or dir (tokenizer, config, 'hf' backend)")
+    p_diag.add_argument("--checkpoint", default=None, help="Converted checkpoint dir ('converted' backend)")
+    p_diag.add_argument("--gguf", default=None, help="q1moe_native GGUF ('gguf' and 'cpp' backends)")
+    p_diag.add_argument(
+        "--backends", default=None, help="Comma list from hf,converted,gguf,cpp (default: all with inputs given)"
+    )
+    p_diag.add_argument("--prompts-file", default=None, help="One user prompt per line (default: held-out set)")
+    p_diag.add_argument("--max-new-tokens", type=int, default=64)
+    p_diag.add_argument("--repetition-penalty", type=float, default=None, help="Override for every backend")
+    p_diag.add_argument("--device", default="auto", help="auto, cuda, or cpu (the cpp backend always runs on CPU)")
+    p_diag.add_argument("--out", default="diagnose_report.json")
+    p_diag.set_defaults(func=_cmd_diagnose)
 
     p_bench = sub.add_parser("bench", help="Run C++ TQ1_G128 + MoE++ Zero-Compute benchmark")
     p_bench.add_argument("--cpp", action="store_true")
