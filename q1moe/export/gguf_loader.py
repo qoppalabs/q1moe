@@ -15,6 +15,7 @@ from q1moe.models.converter import (
     attach_generation_config,
     build_empty_moe_layer_shell,
     install_runtime_tracker,
+    match_saved_dense_projections,
     materialize_meta_buffers,
 )
 from q1moe.models.inspector import find_decoder_layers, inspect_moe_model
@@ -56,6 +57,9 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
     cfg.tc_moe.enabled = bool(md.get("q1moe.tc_moe_enabled", True))
     shexp = reader.tensors.get("blk.0.ffn_gate_shexp.weight")
     cfg.ternary.quantize_shared_experts = bool(shexp is not None and shexp.ggml_type == GGML_TYPE_TQ1_G128)
+    odp = md.get("q1moe.odp_thresholds")
+    if odp:
+        cfg.mc_moe.layer_odp_thresholds = {str(i): float(v) for i, v in enumerate(odp)}
     return cfg
 
 
@@ -134,9 +138,14 @@ def load_q1moe_gguf(
 
             n_exp = int(reader.tensor_shape(f"{bp}.ffn_gate_exps.weight")[0])
             for proj, g_n in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
-                blocks = reader.read_tensor(f"{bp}.{g_n}.weight").reshape(n_exp, -1, TQ1_G128_TOTAL_BYTES_PER_GROUP)
-                for e in range(n_exp):
-                    _tq1_into(sd, f"{mp}.experts.{e}.{proj}", blocks[e])
+                stack = reader.read_tensor(f"{bp}.{g_n}.weight")
+                if t[f"{bp}.{g_n}.weight"].ggml_type == GGML_TYPE_TQ1_G128:
+                    blocks = stack.reshape(n_exp, -1, TQ1_G128_TOTAL_BYTES_PER_GROUP)
+                    for e in range(n_exp):
+                        _tq1_into(sd, f"{mp}.experts.{e}.{proj}", blocks[e])
+                else:  # dense stack: a layer with mixed-precision experts
+                    for e in range(n_exp):
+                        sd[f"{mp}.experts.{e}.{proj}.weight"] = _f(stack[e], dtype)
 
             if f"{bp}.q1moe_const_proj.weight" in t:
                 cw = reader.read_tensor(f"{bp}.q1moe_const_proj.weight")
@@ -161,6 +170,7 @@ def load_q1moe_gguf(
                     reader.read_tensor(f"{bp}.ffn_gate_inp_shexp.weight"), torch.float32
                 )
 
+        match_saved_dense_projections(model, sd.keys())
         res = model.load_state_dict(sd, strict=False, assign=True)
         del sd
         # Signs / constant-expert defaults are regenerated deterministically (seed + layer tag).

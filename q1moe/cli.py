@@ -102,6 +102,17 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
+    # Fail before loading anything: these flags are only read on the streaming teacher-cache path.
+    if args.save_teacher_cache and not args.streaming:
+        print("[q1moe] error: --save-teacher-cache requires --streaming.", file=sys.stderr)
+        return 2
+    if args.calib_jsonl and not args.save_teacher_cache:
+        print(
+            "[q1moe] error: --calib-jsonl only feeds the teacher cache; add --streaming --save-teacher-cache.",
+            file=sys.stderr,
+        )
+        return 2
+
     import torch
     from q1moe.config import Q1MoEConfig
     from q1moe.models.converter import (

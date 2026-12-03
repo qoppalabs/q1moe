@@ -26,6 +26,9 @@ from q1moe.pipelines.training_checkpoint import (
     restore_training_model,
 )
 
+# Best-state snapshot key prefix for per-block ODP thresholds (plain attributes, not state_dict entries).
+_ODP_KEY_PREFIX = "__odp_threshold__."
+
 
 @dataclass
 class CycleEvaluation:
@@ -112,11 +115,12 @@ class AutoFeedbackPipeline:
 
         total_nll = 0.0
         total_tokens = 0
-        kl_sum = 0.0
-        kl_batches = 0
+        kl_sum = 0.0  # token-weighted, so the result does not depend on how the cache is batched
+        kl_tokens = 0
         zero_ratios: List[float] = []
         eff_k_list: List[float] = []
         entropy_list: List[float] = []
+        stat_tokens = 0
         measured_tokens = 0
 
         t0 = time.perf_counter()
@@ -142,20 +146,23 @@ class AutoFeedbackPipeline:
                 )
                 mark_step_if_xla(device)
 
-                measured_tokens += int(batch_toks_t.item())
+                batch_toks = int(batch_toks_t.item())
+                measured_tokens += batch_toks
                 if loss_t is not None and shift_toks_t is not None:
                     total_nll += float(loss_t.item())
                     total_tokens += int(shift_toks_t.item())
-                kl_sum += float(kl_t.item())
-                kl_batches += 1
+                kl_sum += float(kl_t.item()) * batch_toks  # kl_t is the mean over this batch's real tokens
+                kl_tokens += batch_toks
 
                 tracker = getattr(self.model, "q1moe_tracker", None)
                 if tracker is not None:
                     summary = tracker.summary()
                     if summary:
-                        zero_ratios.append(float(summary["mean_zero_ratio"]))
-                        eff_k_list.append(float(summary["mean_effective_active_experts"]))
-                        entropy_list.append(float(summary["mean_entropy_ratio"]))
+                        # Router stats are per-token means over this batch: weight them like KL.
+                        zero_ratios.append(float(summary["mean_zero_ratio"]) * batch_toks)
+                        eff_k_list.append(float(summary["mean_effective_active_experts"]) * batch_toks)
+                        entropy_list.append(float(summary["mean_entropy_ratio"]) * batch_toks)
+                        stat_tokens += batch_toks
 
         elapsed = max(time.perf_counter() - t0, 1e-6)
         if was_training:
@@ -164,10 +171,10 @@ class AutoFeedbackPipeline:
         val_ppl = perplexity_from_nll(total_nll, total_tokens)
         base_ppl = max(cache.baseline_ppl, 1e-8)
         ppl_delta_pct = ((val_ppl - base_ppl) / base_ppl) * 100.0
-        mean_kl = kl_sum / max(kl_batches, 1)
-        mean_zero = sum(zero_ratios) / max(len(zero_ratios), 1)
-        mean_eff_k = sum(eff_k_list) / max(len(eff_k_list), 1)
-        mean_ent = sum(entropy_list) / max(len(entropy_list), 1)
+        mean_kl = kl_sum / max(kl_tokens, 1)
+        mean_zero = sum(zero_ratios) / max(stat_tokens, 1)
+        mean_eff_k = sum(eff_k_list) / max(stat_tokens, 1)
+        mean_ent = sum(entropy_list) / max(stat_tokens, 1)
         tok_per_sec = measured_tokens / elapsed
 
         af_cfg = self.cfg.auto_feedback
@@ -191,8 +198,10 @@ class AutoFeedbackPipeline:
         )
 
     def _snapshot_mutable_state(self) -> Dict[str, torch.Tensor]:
-        """Snapshot only retro-trained parameters (routers, gating residuals, constant experts, scales)."""
+        """Snapshot everything a cycle can change: trained params, repacked trits, ODP thresholds."""
         snap: Dict[str, torch.Tensor] = {}
+        # Full STE repacks trits after every cycle; other modes never touch them (~2.5 GB to copy).
+        trits_change = self.cfg.retro_train.mode == "full_ste"
         for mod_name, mod in self.model.named_modules():
             prefix = f"{mod_name}." if mod_name else ""
             if isinstance(mod, (HeteroTernaryRouter, ConstantExpert)):
@@ -203,7 +212,18 @@ class AutoFeedbackPipeline:
                 snap[f"{prefix}scales"] = mod.scales.detach().cpu().clone()
                 if mod.bias is not None:
                     snap[f"{prefix}bias"] = mod.bias.detach().cpu().clone()
+                if trits_change:
+                    snap[f"{prefix}packed_trits"] = mod.packed_trits.detach().cpu().clone()
+            elif isinstance(mod, Q1MoESparseBlock):
+                snap[f"{_ODP_KEY_PREFIX}{mod_name}"] = torch.tensor(mod.odp_threshold, dtype=torch.float64)
         return snap
+
+    def _restore_mutable_state(self, snap: Dict[str, torch.Tensor]) -> None:
+        self.model.load_state_dict({k: v for k, v in snap.items() if not k.startswith(_ODP_KEY_PREFIX)}, strict=False)
+        for mod_name, mod in self.model.named_modules():
+            key = f"{_ODP_KEY_PREFIX}{mod_name}"
+            if isinstance(mod, Q1MoESparseBlock) and key in snap:
+                mod.odp_threshold = float(snap[key])
 
     def _is_better(self, ev: CycleEvaluation, best: CycleEvaluation) -> bool:
         kl_limit = max(best.mean_kl_div * 1.15, self.cfg.auto_feedback.max_kl_div)
@@ -328,7 +348,7 @@ class AutoFeedbackPipeline:
                 )
 
         assert best_eval is not None
-        self.model.load_state_dict(best_state, strict=False)
+        self._restore_mutable_state(best_state)
 
         return AutoFeedbackReport(
             baseline_ppl=cache.baseline_ppl,

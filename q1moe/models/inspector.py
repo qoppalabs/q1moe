@@ -8,6 +8,9 @@ from typing import Dict, List, Optional
 
 import torch.nn as nn
 
+# Routers that always renormalize the selected top-k weights but expose no norm_topk_prob flag.
+_ALWAYS_NORM_TOPK_MODEL_TYPES = frozenset({"mixtral"})
+
 
 @dataclass
 class MoELayerSpec:
@@ -150,11 +153,12 @@ def inspect_moe_model(model: nn.Module) -> List[MoELayerSpec]:
                 getattr(moe_mod, "top_k", getattr(cfg, "num_experts_per_tok", 2)),
             )
         )
+        norm_default = getattr(cfg, "model_type", None) in _ALWAYS_NORM_TOPK_MODEL_TYPES
         norm_topk_prob = bool(
             getattr(
                 router_mod,
                 "norm_topk_prob",
-                getattr(moe_mod, "norm_topk_prob", getattr(cfg, "norm_topk_prob", False)),
+                getattr(moe_mod, "norm_topk_prob", getattr(cfg, "norm_topk_prob", norm_default)),
             )
         )
 

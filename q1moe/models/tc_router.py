@@ -69,6 +69,8 @@ class RouterOutput:
     hard_zero_ratio: torch.Tensor
     effective_active_ffn_per_token: torch.Tensor
     load_balance_entropy: torch.Tensor
+    # [T] float weights (1 = real token, 0 = padding) used for the reductions above; None = all tokens.
+    token_mask: Optional[torch.Tensor] = None
 
 
 class HeteroTernaryRouter(nn.Module):
@@ -132,8 +134,17 @@ class HeteroTernaryRouter(nn.Module):
         hidden_states_flat: torch.Tensor,
         prev_router_logits: Optional[torch.Tensor] = None,
         odp_threshold: float = 0.0,
+        token_mask: Optional[torch.Tensor] = None,
     ) -> RouterOutput:
         logits = F.linear(hidden_states_flat.float(), self.weight, self.bias)
+        m = None
+        if token_mask is not None and token_mask.numel() == logits.shape[0]:
+            m = token_mask.reshape(-1).to(device=logits.device, dtype=logits.dtype)
+
+        def token_mean(v: torch.Tensor) -> torch.Tensor:
+            # Padding must not steer the skip-ratio, reward, or balance statistics.
+            return v.mean() if m is None else (v * m).sum() / m.sum().clamp_min(1.0)
+
         if (
             self.use_gating_residual
             and prev_router_logits is not None
@@ -161,9 +172,9 @@ class HeteroTernaryRouter(nn.Module):
 
         if self.num_zero_experts > 0:
             zero_probs = probs[:, self.offset_zero :]
-            expected_zero_ratio = zero_probs.sum(dim=-1).mean()
-            max_zero_prob = zero_probs.max(dim=-1).values.mean()
-            hard_zero_ratio = (topk_indices >= self.offset_zero).float().mean()
+            expected_zero_ratio = token_mean(zero_probs.sum(dim=-1))
+            max_zero_prob = token_mean(zero_probs.max(dim=-1).values)
+            hard_zero_ratio = token_mean((topk_indices >= self.offset_zero).float().mean(dim=-1))
         else:
             expected_zero_ratio = logits.new_zeros(())
             max_zero_prob = logits.new_zeros(())
@@ -171,7 +182,7 @@ class HeteroTernaryRouter(nn.Module):
 
         effective_active_ffn = float(self.top_k) * (1.0 - hard_zero_ratio)
         max_entropy = float(torch.log(torch.tensor(float(self.total_choices))).item())
-        load_balance_entropy = token_entropy.mean() / max(max_entropy, 1e-8)
+        load_balance_entropy = token_mean(token_entropy) / max(max_entropy, 1e-8)
 
         return RouterOutput(
             logits=logits,
@@ -183,6 +194,7 @@ class HeteroTernaryRouter(nn.Module):
             hard_zero_ratio=hard_zero_ratio,
             effective_active_ffn_per_token=effective_active_ffn,
             load_balance_entropy=load_balance_entropy,
+            token_mask=m,
         )
 
 
@@ -277,13 +289,16 @@ class Q1MoESparseBlock(nn.Module):
         x_flat = hidden_states.reshape(-1, self.hidden_size)
 
         prev_logits = None
+        token_mask = None
         if self._runtime_tracker is not None:
             prev_logits = self._runtime_tracker.get_prev_logits(self.layer_idx)
+            token_mask = getattr(self._runtime_tracker, "token_mask", None)
 
         router_out = self.gate(
             x_flat,
             prev_router_logits=prev_logits,
             odp_threshold=self.odp_threshold,
+            token_mask=token_mask,
         )
         self.last_router_output = router_out
 

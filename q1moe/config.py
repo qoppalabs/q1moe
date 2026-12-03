@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 import yaml
 
@@ -59,6 +59,8 @@ class MCMoEConfig:
     enabled: bool = True
     target_avg_bits: float = 1.85
     odp_threshold: float = 0.0
+    # Per-layer thresholds chosen by Auto-Feedback, keyed by str(layer_idx); saved with checkpoints.
+    layer_odp_thresholds: Optional[Dict[str, float]] = None
 
 
 @dataclass

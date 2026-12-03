@@ -374,17 +374,12 @@ class TernaryG128Linear(nn.Module):
         self.ste_mode = True
 
     def disable_ste_mode_and_repack(self) -> None:
-        """Re-quantize latent rotated weights into packed TQ1_G128 and free latent FP32 tensor."""
+        """Pack the trained latent weights with the learned scales and free the latent FP32 tensor."""
         if self.latent_weight is not None:
             with torch.no_grad():
-                trits, scales_fp16 = quantize_ternary_g128(
-                    self.latent_weight.detach(),
-                    group_size=self.group_size,
-                    grid_steps=9,
-                    alt_iters=3,
-                )
-                self.packed_trits.copy_(pack_trits_tq1_g128(trits))
-                self.scales.copy_(scales_fp16.float())
+                # Same rounding and scales as the STE forward, so the packed layer equals the trained one.
+                trits = self._ste_trits(self._latent_groups(self.latent_weight.detach()))
+                self.packed_trits.copy_(pack_trits_tq1_g128(trits.to(torch.int8)))
             self.latent_weight = None
         self.ste_mode = False
 
@@ -397,16 +392,22 @@ class TernaryG128Linear(nn.Module):
             w = w[:, : self.in_features]
         return w
 
-    def _ste_quantize_weight_rot(self, w_rot: torch.Tensor) -> torch.Tensor:
+    def _latent_groups(self, w_rot: torch.Tensor) -> torch.Tensor:
         pad = self.padded_in_features - self.in_features
         w_pad = F.pad(w_rot, (0, pad)) if pad > 0 else w_rot
-        w_groups = w_pad.reshape(self.num_groups, self.group_size)
-        safe_scale = torch.where(self.scales.abs() > 1e-8, self.scales, torch.ones_like(self.scales))
-        trits = torch.clamp(torch.round(w_groups / safe_scale), -1.0, 1.0)
-        w_q = (trits * self.scales).reshape(self.out_features, self.padded_in_features)
-        if pad > 0:
-            w_q = w_q[:, : self.in_features]
-        return w_rot + (w_q - w_rot).detach()
+        return w_pad.reshape(self.num_groups, self.group_size)
+
+    def _ste_trits(self, w_groups: torch.Tensor) -> torch.Tensor:
+        scales = self.scales.detach()
+        safe_scale = torch.where(scales.abs() > 1e-8, scales, torch.ones_like(scales))
+        return torch.clamp(torch.round(w_groups.detach() / safe_scale), -1.0, 1.0)
+
+    def _ste_quantize_weight_rot(self, w_rot: torch.Tensor) -> torch.Tensor:
+        w_groups = self._latent_groups(w_rot)
+        # Value = trits * scales. Gradients: straight-through to the latent weights, trits to the scales.
+        w_q = self._ste_trits(w_groups) * self.scales + (w_groups - w_groups.detach())
+        w_q = w_q.reshape(self.out_features, self.padded_in_features)
+        return w_q[:, : self.in_features] if self.padded_in_features > self.in_features else w_q
 
     def memory_bytes(self) -> int:
         """Exact packed storage footprint in bytes (packed trits + FP16 scales + optional bias)."""

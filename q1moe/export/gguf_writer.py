@@ -81,6 +81,9 @@ class GGUFWriter:
     def add_string_array(self, key: str, vals: List[str]) -> None:
         self.metadata.append((key, GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, [str(v) for v in vals])))
 
+    def add_float32_array(self, key: str, vals: List[float]) -> None:
+        self.metadata.append((key, GGUF_TYPE_ARRAY, (GGUF_TYPE_FLOAT32, [float(v) for v in vals])))
+
     def add_tensor(
         self,
         name: str,
@@ -119,6 +122,8 @@ class GGUFWriter:
             for elem in elems:
                 if elem_type == GGUF_TYPE_STRING:
                     out.extend(_pack_string(elem))
+                elif elem_type == GGUF_TYPE_FLOAT32:
+                    out.extend(struct.pack("<f", elem))
                 else:
                     raise ValueError(f"Unsupported GGUF array element type {elem_type}")
         else:
@@ -327,6 +332,9 @@ def export_q1moe_to_gguf(
     writer.add_string_array("q1moe.zero_expert_types", first_moe.zero_expert_types)
     writer.add_bool("q1moe.tc_moe_enabled", first_moe.gate.tc_enabled)
     writer.add_bool("q1moe.gating_residuals", cfg.moe_pp.gating_residuals)
+    # Per-layer ODP thresholds tuned by Auto-Feedback (0.0 = no pruning / no MoE in that layer).
+    odp_by_layer = {m.layer_idx: m.odp_threshold for m in model.modules() if isinstance(m, Q1MoESparseBlock)}
+    writer.add_float32_array("q1moe.odp_thresholds", [odp_by_layer.get(i, 0.0) for i in range(len(layers))])
 
     # Export embeddings & lm_head
     inner = getattr(model, "model", model)
@@ -427,7 +435,9 @@ def export_q1moe_to_gguf(
             for proj_attr, gguf_exps in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
                 first_lin = getattr(mlp.experts[0], proj_attr)
                 e_shape = (n_ffn, first_lin.out_features, first_lin.in_features)
-                if mode == "q1moe_native" and isinstance(first_lin, TernaryG128Linear):
+                # One GGML type per stack: layers with dense (mixed-precision) experts export as F16.
+                all_ternary = all(isinstance(getattr(exp, proj_attr), TernaryG128Linear) for exp in mlp.experts)
+                if mode == "q1moe_native" and all_ternary:
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_exps}.weight",
                         e_shape,

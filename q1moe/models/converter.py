@@ -7,7 +7,7 @@ import shutil
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -38,14 +38,19 @@ class Q1MoERuntimeTracker:
     def __init__(self) -> None:
         self._layer_logits: Dict[int, torch.Tensor] = {}
         self._router_outputs_by_layer: Dict[int, RouterOutput] = {}
+        # Flattened [B*T] attention mask of the current forward; routers ignore it on a shape mismatch
+        # (KV-cache decode steps). Kept until the next forward so checkpoint recomputation sees it too.
+        self.token_mask: Optional[torch.Tensor] = None
 
     @property
     def router_outputs(self) -> List[RouterOutput]:
         return [self._router_outputs_by_layer[idx] for idx in sorted(self._router_outputs_by_layer)]
 
-    def reset(self) -> None:
+    def reset(self, attention_mask: Optional[torch.Tensor] = None) -> None:
         self._layer_logits.clear()
         self._router_outputs_by_layer.clear()
+        is_2d = isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 2
+        self.token_mask = attention_mask.reshape(-1) if is_2d else None
 
     def get_prev_logits(self, layer_idx: int) -> Optional[torch.Tensor]:
         return self._layer_logits.get(layer_idx - 1)
@@ -78,7 +83,9 @@ class Q1MoERuntimeTracker:
 def attach_tracker_reset_hook(model: nn.Module, tracker: Q1MoERuntimeTracker) -> None:
     if getattr(model, "_q1moe_reset_hook", None) is not None:
         model._q1moe_reset_hook.remove()
-    handle = model.register_forward_pre_hook(lambda _mod, _args, _kwargs=None: tracker.reset())
+    handle = model.register_forward_pre_hook(
+        lambda _mod, _args, kwargs: tracker.reset(kwargs.get("attention_mask")), with_kwargs=True
+    )
     model._q1moe_reset_hook = handle
     model.q1moe_tracker = tracker
 
@@ -311,7 +318,7 @@ def _convert_single_moe_layer(
         shared_expert_gate=shared_gate,
         merge_opposite_signs=cfg.tc_moe.merge_opposite_signs,
         return_tuple=spec.mlp_returns_tuple,
-        odp_threshold=cfg.mc_moe.odp_threshold if cfg.mc_moe.enabled else 0.0,
+        odp_threshold=_initial_odp_threshold(cfg, spec.layer_idx),
     )
 
 
@@ -560,6 +567,10 @@ def save_converted_q1moe_checkpoint(
     """Save converted Q1MoE model state_dict, q1moe_config.json, and HF config."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    # Auto-Feedback tunes ODP per layer; these plain attributes are not part of the state_dict.
+    blocks = [m for m in model.modules() if isinstance(m, Q1MoESparseBlock)]
+    if blocks:
+        cfg.mc_moe.layer_odp_thresholds = {str(b.layer_idx): float(b.odp_threshold) for b in blocks}
     cfg.save(out / "q1moe_config.json")
     if hf_config is not None and hasattr(hf_config, "save_pretrained"):
         hf_config.save_pretrained(out)
@@ -591,6 +602,31 @@ def _empty_ternary(
         ste_mode=t.ste_mode,
         random_signs=t.random_signs,
     )
+
+
+def match_saved_dense_projections(model: nn.Module, saved_keys: Iterable[str]) -> None:
+    """Swap ternary shells for dense nn.Linear wherever the saved state holds a dense weight.
+
+    Mixed-precision conversion keeps protected experts dense, but loader shells start all-ternary.
+    """
+    keys = set(saved_keys)
+    for name, mod in list(model.named_modules()):
+        if not isinstance(mod, TernaryG128Linear):
+            continue
+        if f"{name}.weight" not in keys or f"{name}.packed_trits" in keys:
+            continue
+        parent_name, _, attr = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        dense = nn.Linear(mod.in_features, mod.out_features, bias=f"{name}.bias" in keys, device="meta")
+        setattr(parent, attr, dense)
+
+
+def _initial_odp_threshold(cfg: Q1MoEConfig, layer_idx: int) -> float:
+    """Per-layer ODP threshold saved by Auto-Feedback, else the global config value."""
+    if not cfg.mc_moe.enabled:
+        return 0.0
+    per_layer = cfg.mc_moe.layer_odp_thresholds or {}
+    return float(per_layer.get(str(layer_idx), cfg.mc_moe.odp_threshold))
 
 
 def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESparseBlock:
@@ -644,7 +680,7 @@ def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESp
         shared_expert_gate=shared_gate,
         merge_opposite_signs=cfg.tc_moe.merge_opposite_signs,
         return_tuple=spec.mlp_returns_tuple,
-        odp_threshold=cfg.mc_moe.odp_threshold if cfg.mc_moe.enabled else 0.0,
+        odp_threshold=_initial_odp_threshold(cfg, spec.layer_idx),
     )
 
 
@@ -696,6 +732,7 @@ def load_converted_q1moe_checkpoint(
                         ),
                     )
 
+    match_saved_dense_projections(model, state_dict.keys())
     model.load_state_dict(state_dict, strict=True, assign=True)
     del state_dict
 
