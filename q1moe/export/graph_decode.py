@@ -177,7 +177,8 @@ class GraphDecoder:
         side.wait_stream(current)
         prev_mode = torch.cuda.get_sync_debug_mode()
         try:
-            with torch.cuda.stream(side):
+            with torch.cuda.stream(side), warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Synchronization debug mode is a prototype")
                 torch.cuda.set_sync_debug_mode("error")
                 try:
                     self._forward(self._ids, self._pos, self._cache_pos, self._mask)
@@ -263,6 +264,23 @@ class GraphDecoder:
             streamer.end()
         out = torch.tensor([new], dtype=input_ids.dtype, device=self.device)
         return torch.cat([input_ids, out], dim=1)
+
+    @torch.no_grad()
+    def score(self, input_ids: torch.Tensor, n_prompt: int) -> torch.Tensor:
+        """Next-token logits for input_ids[:, n_prompt:] (rows for positions n_prompt-1 .. L-2, at least one)
+        through the same prefill + decode step as generate(), i.e. graph replays on CUDA."""
+        input_ids = input_ids.to(self.device)
+        total = input_ids.shape[1]
+        self._prepare_cache(total)
+        rows = [self._prefill(input_ids[:, :n_prompt])]
+        assert self._mask is not None
+        for pos in range(n_prompt, total - 1):
+            self._ids.copy_(input_ids[:, pos : pos + 1])
+            self._pos.fill_(pos)
+            self._cache_pos.fill_(pos)
+            self._mask[..., pos] = True
+            rows.append(self._step().clone())  # graph output is overwritten by the next replay
+        return torch.cat(rows, dim=0)
 
     def maybe_generate(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Optional[torch.Tensor]:
         """Handle a model.generate(...) call, or return None to let HF generate() run it."""
