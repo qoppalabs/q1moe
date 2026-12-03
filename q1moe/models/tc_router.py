@@ -248,6 +248,8 @@ class Q1MoESparseBlock(nn.Module):
 
         # Runtime tracker reference attached by converter
         self._runtime_tracker = None
+        # Optional fused Triton dispatch (q1moe.export.triton_runtime.install_triton_moe_runtime)
+        self._fused_runtime = None
         # Stats from most recent forward call (used by unit tests and telemetry)
         self.last_router_output: Optional[RouterOutput] = None
         self.last_ffn_expert_calls: int = 0
@@ -311,7 +313,12 @@ class Q1MoESparseBlock(nn.Module):
         topk_idx = router_out.topk_indices  # [T, K]
         topk_w = router_out.topk_probs.to(x_flat.dtype)  # [T, K]
 
-        if self.static_dispatch or x_flat.device.type == "xla":
+        fused = self._fused_runtime
+        if fused is not None and not fused.accepts(x_flat):
+            fused = None
+        if fused is not None:
+            out = fused.experts_forward(self, x_flat, topk_idx, topk_w)
+        elif self.static_dispatch or x_flat.device.type == "xla":
             out = self._forward_static(x_flat, topk_idx, topk_w)
         else:
             num_ffn = self.gate.num_ffn_experts
@@ -383,7 +390,10 @@ class Q1MoESparseBlock(nn.Module):
 
         # 3. Optional Shared Expert (e.g., Qwen1.5-MoE)
         if self.shared_expert is not None:
-            s_out = self.shared_expert(x_flat).to(out.dtype)
+            if fused is not None and fused.shared is not None:
+                s_out = fused.shared_forward(x_flat).to(out.dtype)
+            else:
+                s_out = self.shared_expert(x_flat).to(out.dtype)
             if self.shared_expert_gate is not None:
                 s_gate = torch.sigmoid(self.shared_expert_gate(x_flat.to(self.shared_expert_gate.weight.dtype)))
                 s_out = s_gate.to(out.dtype) * s_out

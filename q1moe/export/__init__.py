@@ -1,4 +1,4 @@
-"""Export utilities: C++ ctypes bridge and GGUF v3 writer/reader for Q1MoE."""
+"""Export utilities: C++ ctypes bridge, fused Triton runtime, and GGUF v3 writer/reader for Q1MoE."""
 
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ _GGUF_EXPORTS = {
     "export_q1moe_to_gguf",
 }
 
-__all__ = sorted(_CTYPES_EXPORTS | _GGUF_EXPORTS)
+_TRITON_EXPORTS = {"install_triton_moe_runtime", "triton_available"}
+
+__all__ = sorted(_CTYPES_EXPORTS | _GGUF_EXPORTS | _TRITON_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:
@@ -37,4 +39,8 @@ def __getattr__(name: str) -> Any:
         from q1moe.export import gguf_writer
 
         return getattr(gguf_writer, name)
+    if name in _TRITON_EXPORTS:
+        from q1moe.export import triton_runtime
+
+        return getattr(triton_runtime, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
