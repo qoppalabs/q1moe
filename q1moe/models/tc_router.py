@@ -46,7 +46,8 @@ def online_dynamic_pruning(
         protected = token_entropy >= thresh
         prune_mask = prune_mask & (~protected.unsqueeze(-1))
 
-    if prune_mask.device.type != "xla" and not prune_mask.any():
+    # Shortcut only on CPU: on CUDA/XLA it is a host sync (blocks CUDA-graph capture); the result is the same.
+    if prune_mask.device.type == "cpu" and not prune_mask.any():
         return topk_weights, topk_indices
 
     orig_sum = topk_weights.sum(dim=-1, keepdim=True)
