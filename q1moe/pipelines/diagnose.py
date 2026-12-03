@@ -268,9 +268,13 @@ def run_diagnosis(
                     ref_new.append(new_ids)
                 # Score on the reference path: next-token distributions at every continuation position.
                 forced = torch.cat([ids, torch.tensor([ref_new[p_i]], dtype=ids.dtype)], dim=1).to(dev)
-                logits = model(input_ids=forced, use_cache=False).logits[0].float().cpu()
-                start = ids.shape[1] - 1
-                lp_this.append(F.log_softmax(logits[start : max(forced.shape[1] - 1, start + 1)], dim=-1))
+                decoder = getattr(model, "_q1moe_graph_decoder", None)
+                if decoder is not None:  # score through the static cache + graph replays it decodes with
+                    lp_this.append(F.log_softmax(decoder.score(forced, ids.shape[1]).float().cpu(), dim=-1))
+                else:
+                    logits = model(input_ids=forced, use_cache=False).logits[0].float().cpu()
+                    start = ids.shape[1] - 1
+                    lp_this.append(F.log_softmax(logits[start : max(forced.shape[1] - 1, start + 1)], dim=-1))
                 rec = {
                     "prompt": texts[p_i],
                     "generated_ids": new_ids,
