@@ -133,14 +133,34 @@ def pack_trits_tq1_g128(trits: torch.Tensor) -> torch.Tensor:
     return packed
 
 
+_TRIT_LUT_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _trit_lut(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """[256, 5] table mapping each packed byte to its 5 trits in {-1, 0, +1}, cached per device/dtype."""
+    key = (str(device), dtype)
+    lut = _TRIT_LUT_CACHE.get(key)
+    if lut is None:
+        with torch.inference_mode(False):  # usable later under autograd too
+            codes = torch.arange(256, dtype=torch.int32).unsqueeze(-1)
+            powers = torch.tensor([1, 3, 9, 27, 81], dtype=torch.int32)
+            lut = ((codes // powers) % 3 - 1).to(device=device, dtype=dtype)
+        _TRIT_LUT_CACHE[key] = lut
+    return lut
+
+
+def _unpack_trits_as(packed: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Unpack [N_groups, 26] bytes into [N_groups, 128] trits of `dtype` with a single table gather."""
+    lut = _trit_lut(packed.device, dtype)
+    trits = torch.index_select(lut, 0, packed.reshape(-1).to(torch.int32))
+    return trits.reshape(packed.shape[0], TQ1_G128_PACKED_BYTES * 5)[:, :TQ1_G128_GROUP_SIZE]
+
+
 def unpack_trits_tq1_g128(packed: torch.Tensor) -> torch.Tensor:
     """Unpack uint8 [N_groups, 26] back to int8 [N_groups, 128] in {-1, 0, +1}."""
     if packed.ndim != 2 or packed.shape[1] != TQ1_G128_PACKED_BYTES:
         raise ValueError(f"Expected shape [N_groups, 26], got {tuple(packed.shape)}")
-    powers = torch.tensor([1, 3, 9, 27, 81], device=packed.device, dtype=torch.int32)
-    u5 = (packed.to(torch.int32).unsqueeze(-1) // powers) % 3
-    trits = u5.reshape(packed.shape[0], TQ1_G128_PACKED_BYTES * 5)[:, :TQ1_G128_GROUP_SIZE] - 1
-    return trits.to(torch.int8)
+    return _unpack_trits_as(packed, torch.int8).contiguous()
 
 
 class TernaryG128Linear(nn.Module):
@@ -370,7 +390,7 @@ class TernaryG128Linear(nn.Module):
 
     def dequantize_weight_rot(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """Unpack trits and multiply by group scales in the rotated basis."""
-        trits = unpack_trits_tq1_g128(self.packed_trits).to(dtype)
+        trits = _unpack_trits_as(self.packed_trits, dtype)
         w_groups = trits * self.scales.to(dtype)
         w = w_groups.reshape(self.out_features, self.padded_in_features)
         if self.padded_in_features > self.in_features:

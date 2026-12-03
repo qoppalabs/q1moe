@@ -92,6 +92,24 @@ def install_runtime_tracker(model: nn.Module, blocks: List[Q1MoESparseBlock]) ->
     return tracker
 
 
+def attach_generation_config(model: nn.Module, *sources: Any) -> None:
+    """Use the first available generation_config.json (stop ids, pad id, repetition penalty).
+
+    Models built with from_config() only get defaults derived from config.json, which drops the
+    chat model's extra stop ids and repetition penalty and makes greedy replies loop and run long.
+    """
+    from transformers import GenerationConfig
+
+    for src in sources:
+        if src is None:
+            continue
+        try:
+            model.generation_config = GenerationConfig.from_pretrained(str(src))
+            return
+        except Exception:  # noqa: BLE001 - missing file / offline: keep the config-derived defaults
+            continue
+
+
 def materialize_meta_buffers(model: nn.Module, hf_config: Any) -> None:
     """Replace leftover meta buffers (e.g. rotary inv_freq) with real CPU tensors."""
     for mod in model.modules():
@@ -547,6 +565,12 @@ def save_converted_q1moe_checkpoint(
         hf_config.save_pretrained(out)
     elif getattr(model, "config", None) is not None and hasattr(model.config, "save_pretrained"):
         model.config.save_pretrained(out)
+    gen_cfg = getattr(model, "generation_config", None)
+    if gen_cfg is not None:
+        try:
+            gen_cfg.save_pretrained(out)
+        except ValueError as exc:  # transformers refuses to save configs that fail validation
+            warnings.warn(f"generation_config.json not saved: {exc}", stacklevel=2)
     torch.save(model.state_dict(), out / "q1moe_model.pt")
     return out
 
@@ -680,6 +704,7 @@ def load_converted_q1moe_checkpoint(
 
     materialize_meta_buffers(model, hf_cfg)
     install_runtime_tracker(model, blocks)
+    attach_generation_config(model, ckpt if (ckpt / "generation_config.json").exists() else cfg.base_model_id)
     target_dev = resolve_device(device)
     return model.to(target_dev), cfg
 
@@ -805,6 +830,7 @@ def stream_convert_hf_checkpoint(
 
         with init_empty_weights():
             model = AutoModelForCausalLM.from_config(hf_cfg)
+        attach_generation_config(model, source.local_dir)
 
         layers = find_decoder_layers(model)
         num_layers = len(layers)

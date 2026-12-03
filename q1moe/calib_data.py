@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -138,20 +140,39 @@ DEFAULT_CALIB_CONVERSATIONS: List[List[Dict[str, str]]] = [
 ]
 
 
+def load_chat_jsonl(path: str | Path) -> List[List[Dict[str, str]]]:
+    """Read conversations from JSONL: one `{"messages": [{"role": ..., "content": ...}, ...]}` per line."""
+    convs: List[List[Dict[str, str]]] = []
+    for line_no, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        msgs = row.get("messages") if isinstance(row, dict) else row
+        if not isinstance(msgs, list) or not msgs or not all(
+            isinstance(m, dict) and isinstance(m.get("role"), str) and isinstance(m.get("content"), str) for m in msgs
+        ):
+            raise ValueError(f'{path}:{line_no}: expected {{"messages": [{{"role": str, "content": str}}, ...]}}')
+        convs.append([{"role": m["role"], "content": m["content"]} for m in msgs])
+    return convs
+
+
 def build_chatml_calibration_batches(
     model_id: str,
     batch_size: int = 2,
     seq_len: int = 128,
     max_samples: Optional[int] = None,
+    extra_conversations: Optional[List[List[Dict[str, str]]]] = None,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
-    """Format and tokenize diverse conversations using the model's ChatML template."""
+    """Format and tokenize the built-in set plus any extra conversations with the model's chat template."""
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    convs = DEFAULT_CALIB_CONVERSATIONS[:max_samples] if max_samples is not None else DEFAULT_CALIB_CONVERSATIONS
+    convs = DEFAULT_CALIB_CONVERSATIONS + list(extra_conversations or [])
+    if max_samples is not None:
+        convs = convs[:max_samples]
     texts: List[str] = []
     for conv in convs:
         if getattr(tokenizer, "chat_template", None):

@@ -196,7 +196,8 @@ class AutoFeedbackPipeline:
         for mod_name, mod in self.model.named_modules():
             prefix = f"{mod_name}." if mod_name else ""
             if isinstance(mod, (HeteroTernaryRouter, ConstantExpert)):
-                for p_name, p in mod.named_parameters(recurse=False):
+                # Recurse: gate_res_proj and ConstantExpert.proj are trained submodules too.
+                for p_name, p in mod.named_parameters():
                     snap[f"{prefix}{p_name}"] = p.detach().cpu().clone()
             elif isinstance(mod, TernaryG128Linear):
                 snap[f"{prefix}scales"] = mod.scales.detach().cpu().clone()

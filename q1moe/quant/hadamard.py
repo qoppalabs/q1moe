@@ -46,6 +46,23 @@ def deterministic_sign_vector(
     return torch.from_numpy(signs_np).to(device=device, dtype=dtype)
 
 
+_HADAMARD_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _hadamard_matrix(block_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Normalized natural-order (Sylvester) Hadamard matrix, cached per device/dtype."""
+    key = (block_size, str(device), dtype)
+    mat = _HADAMARD_CACHE.get(key)
+    if mat is None:
+        with torch.inference_mode(False):  # usable later under autograd too
+            m = torch.ones((1, 1), dtype=torch.float64)
+            while m.shape[0] < block_size:
+                m = torch.cat([torch.cat([m, m], dim=1), torch.cat([m, -m], dim=1)], dim=0)
+            mat = (m / math.sqrt(block_size)).to(device=device, dtype=dtype)
+        _HADAMARD_CACHE[key] = mat
+    return mat
+
+
 def fast_walsh_hadamard_block(x: torch.Tensor, block_size: int = 128) -> torch.Tensor:
     """Apply normalized orthogonal Walsh-Hadamard transform along last dimension in blocks."""
     if block_size <= 1:
@@ -56,20 +73,10 @@ def fast_walsh_hadamard_block(x: torch.Tensor, block_size: int = 128) -> torch.T
     if last_dim % block_size != 0:
         raise ValueError(f"last dim {last_dim} is not divisible by block_size {block_size}")
 
-    orig_shape = x.shape
-    y = x.reshape(-1, block_size)
-    num_rows = y.shape[0]
-    step = 1
-    while step < block_size:
-        pairs = block_size // (2 * step)
-        y = y.reshape(num_rows, pairs, 2, step)
-        a = y[:, :, 0, :]
-        b = y[:, :, 1, :]
-        y = torch.stack((a + b, a - b), dim=2).reshape(num_rows, block_size)
-        step *= 2
-
-    y = y * (1.0 / math.sqrt(block_size))
-    return y.reshape(orig_shape)
+    # One matmul instead of log2(block) butterfly stages: same transform, far fewer kernel
+    # launches per decoded token, and a single rounding step in low precision.
+    h = _hadamard_matrix(block_size, x.device, x.dtype)
+    return (x.reshape(-1, block_size) @ h).reshape(x.shape)
 
 
 def apply_orthogonal_rotation(

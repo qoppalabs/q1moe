@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -53,7 +53,8 @@ class _TensorRecord:
     name: str
     dims_ggml: Tuple[int, ...]  # reversed from PyTorch shape
     ggml_type: int
-    data: bytes
+    data: Union[bytes, Callable[[], bytes]]  # callables are serialized only while writing
+    nbytes: int
     offset: int = 0
 
 
@@ -85,10 +86,19 @@ class GGUFWriter:
         name: str,
         shape_pt: Tuple[int, ...],
         ggml_type: int,
-        raw_bytes: bytes,
+        raw_bytes: Union[bytes, Callable[[], bytes]],
+        nbytes: Optional[int] = None,
     ) -> None:
+        """Queue a tensor. Pass a callable plus `nbytes` to serialize it lazily during write()."""
+        if callable(raw_bytes):
+            if nbytes is None:
+                raise ValueError(f"Lazy tensor {name} needs an explicit nbytes.")
+        else:
+            nbytes = len(raw_bytes)
         dims_ggml = tuple(int(d) for d in reversed(shape_pt))
-        self.tensors.append(_TensorRecord(name=name, dims_ggml=dims_ggml, ggml_type=int(ggml_type), data=raw_bytes))
+        self.tensors.append(
+            _TensorRecord(name=name, dims_ggml=dims_ggml, ggml_type=int(ggml_type), data=raw_bytes, nbytes=int(nbytes))
+        )
 
     def _encode_kv(self, key: str, vtype: int, val: Any) -> bytes:
         out = bytearray(_pack_string(key))
@@ -123,9 +133,8 @@ class GGUFWriter:
         cur_off = 0
         for rec in self.tensors:
             rec.offset = cur_off
-            size = len(rec.data)
-            rem = size % self.alignment
-            cur_off += size + ((self.alignment - rem) if rem else 0)
+            rem = rec.nbytes % self.alignment
+            cur_off += rec.nbytes + ((self.alignment - rem) if rem else 0)
 
         header = bytearray()
         header.extend(GGUF_MAGIC)
@@ -143,11 +152,16 @@ class GGUFWriter:
         pad_len = (self.alignment - (len(header) % self.alignment)) % self.alignment
         header.extend(b"\x00" * pad_len)
 
+        # Stream tensor data one record at a time so peak RAM stays ~one tensor, not the whole file.
         with open(out_path, "wb") as f:
             f.write(header)
             for rec in self.tensors:
-                f.write(rec.data)
-                rem = len(rec.data) % self.alignment
+                data = rec.data() if callable(rec.data) else rec.data
+                if len(data) != rec.nbytes:
+                    raise ValueError(f"Tensor {rec.name}: expected {rec.nbytes} bytes, got {len(data)}.")
+                f.write(data)
+                del data
+                rem = rec.nbytes % self.alignment
                 if rem:
                     f.write(b"\x00" * (self.alignment - rem))
         return out_path
@@ -318,12 +332,24 @@ def export_q1moe_to_gguf(
     inner = getattr(model, "model", model)
     if hasattr(inner, "embed_tokens"):
         w_emb = inner.embed_tokens.weight
-        writer.add_tensor("token_embd.weight", tuple(w_emb.shape), GGML_TYPE_F16, _tensor_to_f16_bytes(w_emb))
+        writer.add_tensor(
+            "token_embd.weight",
+            tuple(w_emb.shape),
+            GGML_TYPE_F16,
+            lambda w=w_emb: _tensor_to_f16_bytes(w),
+            nbytes=w_emb.numel() * 2,
+        )
     if hasattr(inner, "norm"):
         writer.add_tensor("output_norm.weight", tuple(inner.norm.weight.shape), GGML_TYPE_F32, _tensor_to_f32_bytes(inner.norm.weight))
     if hasattr(model, "lm_head"):
         w_out = model.lm_head.weight
-        writer.add_tensor("output.weight", tuple(w_out.shape), GGML_TYPE_F16, _tensor_to_f16_bytes(w_out))
+        writer.add_tensor(
+            "output.weight",
+            tuple(w_out.shape),
+            GGML_TYPE_F16,
+            lambda w=w_out: _tensor_to_f16_bytes(w),
+            nbytes=w_out.numel() * 2,
+        )
 
     # Export per-layer tensors
     for l_idx, layer in enumerate(layers):
@@ -333,13 +359,15 @@ def export_q1moe_to_gguf(
                 proj = getattr(attn, hf_name, None)
                 if isinstance(proj, TernaryG128Linear):
                     shape = (proj.out_features, proj.in_features)
-                    raw = _unrotate_ternary_to_f16_bytes(proj)
+                    raw = lambda p=proj: _unrotate_ternary_to_f16_bytes(p)  # noqa: E731
                 elif isinstance(proj, torch.nn.Linear):
                     shape = tuple(proj.weight.shape)
-                    raw = _tensor_to_f16_bytes(proj.weight)
+                    raw = lambda p=proj: _tensor_to_f16_bytes(p.weight)  # noqa: E731
                 else:
                     continue
-                writer.add_tensor(f"blk.{l_idx}.{gguf_name}.weight", shape, GGML_TYPE_F16, raw)
+                writer.add_tensor(
+                    f"blk.{l_idx}.{gguf_name}.weight", shape, GGML_TYPE_F16, raw, nbytes=shape[0] * shape[1] * 2
+                )
                 if proj.bias is not None:
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_name}.bias",
@@ -400,25 +428,28 @@ def export_q1moe_to_gguf(
                 first_lin = getattr(mlp.experts[0], proj_attr)
                 e_shape = (n_ffn, first_lin.out_features, first_lin.in_features)
                 if mode == "q1moe_native" and isinstance(first_lin, TernaryG128Linear):
-                    packed_chunks = [pack_ternary_layer_bytes(getattr(exp, proj_attr)).tobytes() for exp in mlp.experts]
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_exps}.weight",
                         e_shape,
                         GGML_TYPE_TQ1_G128,
-                        b"".join(packed_chunks),
+                        lambda m=mlp, p=proj_attr: b"".join(
+                            pack_ternary_layer_bytes(getattr(exp, p)).tobytes() for exp in m.experts
+                        ),
+                        nbytes=sum(getattr(exp, proj_attr).num_groups for exp in mlp.experts)
+                        * TQ1_G128_TOTAL_BYTES_PER_GROUP,
                     )
                 else:
-                    f16_chunks = [
-                        _unrotate_ternary_to_f16_bytes(getattr(exp, proj_attr))
-                        if isinstance(getattr(exp, proj_attr), TernaryG128Linear)
-                        else _tensor_to_f16_bytes(getattr(exp, proj_attr).weight)
-                        for exp in mlp.experts
-                    ]
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_exps}.weight",
                         e_shape,
                         GGML_TYPE_F16,
-                        b"".join(f16_chunks),
+                        lambda m=mlp, p=proj_attr: b"".join(
+                            _unrotate_ternary_to_f16_bytes(getattr(exp, p))
+                            if isinstance(getattr(exp, p), TernaryG128Linear)
+                            else _tensor_to_f16_bytes(getattr(exp, p).weight)
+                            for exp in m.experts
+                        ),
+                        nbytes=e_shape[0] * e_shape[1] * e_shape[2] * 2,
                     )
 
             # Constant experts (native mode)
@@ -441,15 +472,18 @@ def export_q1moe_to_gguf(
                             f"blk.{l_idx}.{gguf_shexp}.weight",
                             (lin.out_features, lin.in_features),
                             GGML_TYPE_TQ1_G128,
-                            pack_ternary_layer_bytes(lin).tobytes(),
+                            lambda p=lin: pack_ternary_layer_bytes(p).tobytes(),
+                            nbytes=lin.num_groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
                         )
                     else:
-                        raw = _unrotate_ternary_to_f16_bytes(lin) if isinstance(lin, TernaryG128Linear) else _tensor_to_f16_bytes(lin.weight)
                         writer.add_tensor(
                             f"blk.{l_idx}.{gguf_shexp}.weight",
                             (lin.out_features, lin.in_features),
                             GGML_TYPE_F16,
-                            raw,
+                            lambda p=lin: _unrotate_ternary_to_f16_bytes(p)
+                            if isinstance(p, TernaryG128Linear)
+                            else _tensor_to_f16_bytes(p.weight),
+                            nbytes=lin.out_features * lin.in_features * 2,
                         )
                 if mlp.shared_expert_gate is not None:
                     w_sg = mlp.shared_expert_gate.weight

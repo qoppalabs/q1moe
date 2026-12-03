@@ -12,6 +12,7 @@ import torch.nn as nn
 from q1moe.config import Q1MoEConfig
 from q1moe.export.gguf_writer import GGML_TYPE_TQ1_G128, GGUFReader
 from q1moe.models.converter import (
+    attach_generation_config,
     build_empty_moe_layer_shell,
     install_runtime_tracker,
     materialize_meta_buffers,
@@ -175,6 +176,7 @@ def load_q1moe_gguf(
             raise RuntimeError(f"Parameters left uninitialised after GGUF load: {leftover[:8]}")
 
         install_runtime_tracker(model, moe_blocks)
+        attach_generation_config(model, hf_config if isinstance(hf_config, (str, Path)) else None, cfg.base_model_id)
         model.eval()
         return model.to(target_dev), cfg
     finally:

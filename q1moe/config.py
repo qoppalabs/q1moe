@@ -76,7 +76,7 @@ class RetroTrainConfig:
     kd_weight: float = 1.0
     ce_weight: float = 0.0
     mode: str = "scales_and_router"
-    gradient_checkpointing: bool = False
+    gradient_checkpointing: bool = True  # ignored on XLA; without it full-model QAT OOMs on one GPU
 
 
 @dataclass
