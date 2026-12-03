@@ -51,7 +51,7 @@ GGUF Python loader and the C++ MoE kernel (CPU), one at a time. It logs eos ids,
 ids, stop reason and loop metrics, and scores each backend on the base model's own replies: a large KL between
 neighbours pins the step (hf→converted quantization, converted→gguf export, gguf→cpp runtime). If the base
 model already loops, it is a decoding/teacher issue, not compression. A speed table reports batch-1 greedy
-tok/s per backend (warm-up excluded); compare `--backends hf,gguf` on the same GPU. Pick backends with `--backends`
+tok/s per backend (warm-up excluded), split into time to first token (prefill) and the decode rate after it; compare `--backends hf,gguf` on the same GPU. Pick backends with `--backends`
 (e.g. `converted,gguf,cpp` when the base model does not fit). Auto-Feedback runs the same loop metrics on
 held-out prompts every cycle (`--gen-eval-tokens`); cycles that loop (4-gram repeat above 10%, repeated span
 over 16 tokens) or regress from the first clean cycle fail the SLA and are not exported.

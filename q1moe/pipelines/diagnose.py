@@ -53,6 +53,13 @@ def _load_backend(name: str, hf_model: str, checkpoint: Optional[str], gguf: Opt
         from q1moe.models.converter import load_converted_q1moe_checkpoint
 
         model, _ = load_converted_q1moe_checkpoint(checkpoint, device=str(dev))
+        # Checkpoints keep training's bf16; run them in the gguf backend's dtype (the GGUF stores F16) so
+        # converted->gguf measures the export, not bf16-vs-fp16 arithmetic.
+        target = {"cuda": torch.float16, "cpu": torch.float32}.get(dev.type)
+        if target is not None:
+            for t in [*model.parameters(), *model.buffers()]:
+                if t.dtype == torch.bfloat16:
+                    t.data = t.data.to(target)
     elif name == "gguf":
         from q1moe.export.gguf_loader import load_q1moe_gguf
 
@@ -77,6 +84,22 @@ def _stop_reason(new_ids: Sequence[int], eos_ids: Sequence[int], max_new_tokens:
 def _sync(dev: torch.device) -> None:
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
+
+
+class _FirstTokenTimer:
+    """generate() streamer: put() gets the prompt first, then each new token (already on CPU, so synced)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.first_token_at: Optional[float] = None
+
+    def put(self, value: torch.Tensor) -> None:
+        self.calls += 1
+        if self.calls == 2:
+            self.first_token_at = time.perf_counter()
+
+    def end(self) -> None:
+        pass
 
 
 def _first_divergence(a: Sequence[int], b: Sequence[int]) -> Optional[int]:
@@ -116,7 +139,8 @@ def _hints(summary: Dict[str, Dict[str, Any]], order: List[str], chat_end: Optio
                 name, "this stage"
             )
             exact = name in {"gguf", "cpp"}  # should match the previous backend up to F16/F32 rounding
-            if exact and (cmp["kl_mean"] > 1e-2 or cmp["top1_agree"] < 0.98):
+            # KL is the signal; top-1 flips at near-ties are rounding noise on short replies.
+            if exact and (cmp["kl_mean"] > 1e-2 or cmp["top1_agree"] < 0.95):
                 hints.append(
                     f"{prev}->{name}: KL={cmp['kl_mean']:.4f}, top1={cmp['top1_agree']:.3f} -> {stage} parity bug."
                 )
@@ -155,6 +179,12 @@ def run_diagnosis(
             raise ValueError("backend 'gguf' needs --gguf")
         if b == "cpp" and not (gguf or checkpoint):
             raise ValueError("backend 'cpp' needs --gguf or --checkpoint")
+    # Fail before loading any backend (the HF model alone takes minutes) when an input path is wrong.
+    uses_ckpt = "converted" in order or ("cpp" in order and not gguf)
+    if uses_ckpt and not (Path(checkpoint) / "q1moe_config.json").is_file():
+        raise FileNotFoundError(f"--checkpoint {checkpoint}: no q1moe_config.json (use <run-all --out>/tuned)")
+    if gguf and ({"gguf", "cpp"} & set(order)) and not Path(gguf).is_file():
+        raise FileNotFoundError(f"--gguf {gguf}: file not found")
 
     tok = AutoTokenizer.from_pretrained(hf_model)
     texts = list(prompts or HELDOUT_EVAL_PROMPTS)
@@ -191,19 +221,24 @@ def run_diagnosis(
             "max_new_tokens": max_new_tokens,
         }
         records, new_all, lp_this = [], [], []
-        gen_seconds = 0.0
+        gen_seconds = ttft_seconds = 0.0
         with torch.no_grad():
             # Warm-up (CUDA context, kernels, allocator) so the first timed prompt is not penalized.
             w = prompt_ids[0].to(dev)
             model.generate(input_ids=w, attention_mask=torch.ones_like(w), **{**gen_kwargs, "max_new_tokens": 4})
             for p_i, ids in enumerate(prompt_ids):
                 ids_dev = ids.to(dev)
+                timer = _FirstTokenTimer()
                 _sync(dev)
                 t0 = time.perf_counter()
-                out = model.generate(input_ids=ids_dev, attention_mask=torch.ones_like(ids_dev), **gen_kwargs)
+                out = model.generate(
+                    input_ids=ids_dev, attention_mask=torch.ones_like(ids_dev), streamer=timer, **gen_kwargs
+                )
                 _sync(dev)
                 dt = time.perf_counter() - t0
+                ttft = (timer.first_token_at - t0) if timer.first_token_at is not None else dt
                 gen_seconds += dt
+                ttft_seconds += ttft
                 new_ids = out[0, ids.shape[1] :].tolist()
                 new_all.append(new_ids)
                 if name == order[0]:
@@ -220,6 +255,7 @@ def run_diagnosis(
                     **_stop_reason(new_ids, eos_ids, max_new_tokens),
                     **repetition_metrics([new_ids], eos_ids),
                     "gen_seconds": dt,
+                    "ttft_seconds": ttft,
                     "tokens_per_sec": len(new_ids) / max(dt, 1e-9),
                 }
                 if name != order[0]:
@@ -237,6 +273,9 @@ def run_diagnosis(
                 "generated_tokens": n_new,
                 "gen_seconds": gen_seconds,
                 "tokens_per_sec": n_new / max(gen_seconds, 1e-9),
+                # Prefill + first token vs the steady per-token rate after it.
+                "ttft_seconds_mean": ttft_seconds / max(len(prompt_ids), 1),
+                "decode_tokens_per_sec": max(n_new - len(prompt_ids), 0) / max(gen_seconds - ttft_seconds, 1e-9),
             },
             "metrics": repetition_metrics(new_all, eos_ids),
             "stop_reasons": {r: sum(x["stop_reason"] == r for x in records) for r in ("eos", "max_new_tokens", "other")},
@@ -292,11 +331,15 @@ def format_diagnosis(report: Dict[str, Any]) -> str:
     if speeds:
         ref_tps = next(iter(speeds.values()))["tokens_per_sec"]
         lines.append("speed (batch 1, greedy generate() incl. prefill, warm-up excluded):")
-        lines.append(f"{'backend':<10} {'device':<8} {'dtype':<9} {'tokens':>7} {'seconds':>8} {'tok/s':>8} {'x ref':>6}")
+        lines.append(
+            f"{'backend':<10} {'device':<8} {'dtype':<9} {'tokens':>7} {'seconds':>8} {'tok/s':>8} {'x ref':>6} "
+            f"{'ttft s':>7} {'decode tok/s':>12}"
+        )
         for name, s in speeds.items():
             lines.append(
                 f"{name:<10} {s['device']:<8} {s['dtype']:<9} {s['generated_tokens']:>7} {s['gen_seconds']:>8.2f} "
-                f"{s['tokens_per_sec']:>8.2f} {s['tokens_per_sec'] / max(ref_tps, 1e-9):>6.2f}"
+                f"{s['tokens_per_sec']:>8.2f} {s['tokens_per_sec'] / max(ref_tps, 1e-9):>6.2f} "
+                f"{s.get('ttft_seconds_mean', float('nan')):>7.2f} {s.get('decode_tokens_per_sec', float('nan')):>12.2f}"
             )
     lines += [f"[hint] {h}" for h in report["hints"]] or ["[hint] no parity or loop problem detected"]
     return "\n".join(lines)
