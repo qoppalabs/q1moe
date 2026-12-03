@@ -1,12 +1,13 @@
 """Cross-backend generation diagnosis: isolate decoding, quantization, export and runtime-parity bugs.
 
-Runs the same prompts with the same greedy decoding through up to four backends, one at a time:
+Runs the same prompts with the same greedy decoding through up to five backends, one at a time:
   hf        - base HF model (teacher)          converted - converted PyTorch checkpoint
-  gguf      - q1moe_native GGUF, Python loader  cpp       - same GGUF, MoE blocks on the C++ kernel (CPU, F32)
+  gguf      - q1moe_native GGUF, Python loader  triton    - same GGUF, fused Triton TQ1 MoE kernels (CUDA)
+  cpp       - same GGUF, MoE blocks on the C++ kernel (CPU, F32)
 and logs the decoding config (eos ids, repetition penalty), generated ids, stop reason and loop metrics.
 Every backend is also scored on the reference backend's own token path (teacher forcing), so adjacent
 backends can be compared position by position: hf->converted = quantization, converted->gguf = export,
-gguf->cpp = runtime kernel.
+gguf->triton / ->cpp = runtime kernels.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import torch.nn.functional as F
 
 from q1moe.pipelines.auto_feedback import repetition_metrics
 
-BACKENDS = ("hf", "converted", "gguf", "cpp")
+BACKENDS = ("hf", "converted", "gguf", "triton", "cpp")
 
 
 def _load_backend(name: str, hf_model: str, checkpoint: Optional[str], gguf: Optional[str], device: str):
@@ -60,12 +61,19 @@ def _load_backend(name: str, hf_model: str, checkpoint: Optional[str], gguf: Opt
             for t in [*model.parameters(), *model.buffers()]:
                 if t.dtype == torch.bfloat16:
                     t.data = t.data.to(target)
-    elif name == "gguf":
+    elif name in ("gguf", "triton"):
         from q1moe.export.gguf_loader import load_q1moe_gguf
 
         # F32 on CPU so gguf->cpp isolates the kernel instead of bf16-vs-f32 rounding.
         dtype = torch.float32 if dev.type == "cpu" else None
         model, _ = load_q1moe_gguf(gguf, device=dev, hf_config=hf_model, dtype=dtype)
+        if name == "triton":
+            from q1moe.export.triton_runtime import install_triton_moe_runtime, triton_available
+
+            if not triton_available(dev):
+                raise RuntimeError("backend 'triton' needs a CUDA device with Triton installed")
+            if install_triton_moe_runtime(model) == 0:
+                raise RuntimeError("backend 'triton': no MoE layer is eligible for the fused kernels")
     else:
         raise ValueError(f"unknown backend {name!r}; choose from {BACKENDS}")
     return model.eval(), dev
@@ -135,10 +143,13 @@ def _hints(summary: Dict[str, Dict[str, Any]], order: List[str], chat_end: Optio
     for name in order:
         m, cmp = summary[name]["metrics"], summary[name].get("vs_previous")
         if prev is not None and cmp is not None:
-            stage = {"converted": "quantization/conversion", "gguf": "GGUF export/loader", "cpp": "C++ runtime"}.get(
-                name, "this stage"
-            )
-            exact = name in {"gguf", "cpp"}  # should match the previous backend up to F16/F32 rounding
+            stage = {
+                "converted": "quantization/conversion",
+                "gguf": "GGUF export/loader",
+                "triton": "Triton fused kernel",
+                "cpp": "C++ runtime",
+            }.get(name, "this stage")
+            exact = name in {"gguf", "triton", "cpp"}  # should match the previous backend up to F16/F32 rounding
             # KL is the signal; top-1 flips at near-ties are rounding noise on short replies.
             if exact and (cmp["kl_mean"] > 1e-2 or cmp["top1_agree"] < 0.95):
                 hints.append(
@@ -170,20 +181,24 @@ def run_diagnosis(
     from q1moe.cli import _generation_kwargs
 
     if backends is None:
-        backends = ["hf"] + (["converted"] if checkpoint else []) + (["gguf", "cpp"] if gguf else [])
+        from q1moe.device import resolve_device
+        from q1moe.export.triton_runtime import triton_available
+
+        fused = ["triton"] if gguf and triton_available(resolve_device(device)) else []
+        backends = ["hf"] + (["converted"] if checkpoint else []) + (["gguf", *fused, "cpp"] if gguf else [])
     order = [b for b in BACKENDS if b in backends]
     for b in order:
         if b == "converted" and not checkpoint:
             raise ValueError("backend 'converted' needs --checkpoint")
-        if b == "gguf" and not gguf:
-            raise ValueError("backend 'gguf' needs --gguf")
+        if b in ("gguf", "triton") and not gguf:
+            raise ValueError(f"backend '{b}' needs --gguf")
         if b == "cpp" and not (gguf or checkpoint):
             raise ValueError("backend 'cpp' needs --gguf or --checkpoint")
     # Fail before loading any backend (the HF model alone takes minutes) when an input path is wrong.
     uses_ckpt = "converted" in order or ("cpp" in order and not gguf)
     if uses_ckpt and not (Path(checkpoint) / "q1moe_config.json").is_file():
         raise FileNotFoundError(f"--checkpoint {checkpoint}: no q1moe_config.json (use <run-all --out>/tuned)")
-    if gguf and ({"gguf", "cpp"} & set(order)) and not Path(gguf).is_file():
+    if gguf and ({"gguf", "triton", "cpp"} & set(order)) and not Path(gguf).is_file():
         raise FileNotFoundError(f"--gguf {gguf}: file not found")
 
     tok = AutoTokenizer.from_pretrained(hf_model)

@@ -395,6 +395,12 @@ def _load_gguf_for_inference(args: argparse.Namespace):
     dev = resolve_device(args.device)
     print(f"[q1moe] Loading {args.gguf} on {dev} ...", flush=True)
     model, cfg = load_q1moe_gguf(args.gguf, device=dev, hf_config=args.hf_model)
+    if not getattr(args, "no_fused", False):
+        from q1moe.export.triton_runtime import install_triton_moe_runtime, triton_available
+
+        if triton_available(dev):
+            n = install_triton_moe_runtime(model)
+            print(f"[q1moe] Fused Triton MoE kernels on {n} layer(s) (--no-fused to disable)", flush=True)
     tok = AutoTokenizer.from_pretrained(args.hf_model or cfg.base_model_id)
     return model, tok, dev
 
@@ -619,7 +625,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument("--checkpoint", default=None, help="Converted checkpoint dir ('converted' backend)")
     p_diag.add_argument("--gguf", default=None, help="q1moe_native GGUF ('gguf' and 'cpp' backends)")
     p_diag.add_argument(
-        "--backends", default=None, help="Comma list from hf,converted,gguf,cpp (default: all with inputs given)"
+        "--backends",
+        default=None,
+        help="Comma list from hf,converted,gguf,triton,cpp (default: all with inputs given; triton on CUDA)",
     )
     p_diag.add_argument("--prompts-file", default=None, help="One user prompt per line (default: held-out set)")
     p_diag.add_argument("--max-new-tokens", type=int, default=64)
@@ -646,6 +654,11 @@ def build_parser() -> argparse.ArgumentParser:
             type=float,
             default=None,
             help="Override the base model's repetition penalty (Qwen1.5 chat: 1.05); raise to ~1.1 if replies loop",
+        )
+        p.add_argument(
+            "--no-fused",
+            action="store_true",
+            help="CUDA: use the eager PyTorch expert path instead of the fused Triton TQ1 kernels",
         )
         if name == "chat":
             p.add_argument("--prompt", default=None, help="One-shot prompt (omit for interactive chat)")
