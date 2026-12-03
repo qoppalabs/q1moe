@@ -11,6 +11,8 @@ _CTYPES_EXPORTS = {
     "cpp_dequantize_tq1_g128",
     "cpp_gemv_tq1_g128",
     "cpp_moe_layer_forward",
+    "prepare_cpp_moe_block",
+    "install_cpp_moe_runtime",
 }
 
 _GGUF_EXPORTS = {

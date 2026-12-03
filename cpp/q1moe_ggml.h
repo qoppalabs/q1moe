@@ -45,7 +45,19 @@ void q1moe_gemv_tq1_g128(
     float* out
 );
 
-// Zero-computation expert types: 0 = ZERO, 1 = COPY, 2 = CONSTANT
+// One Q1MoE sparse block (must match q1moe.models.tc_router.Q1MoESparseBlock in eval mode).
+//
+// Zero-computation expert types: 0 = ZERO, 1 = COPY, 2 = CONSTANT.
+// Routing: softmax over [FFN+, FFN- (if tc_enabled), zero experts]; top-k; optional renormalization
+// (norm_topk_prob, GGUF q1moe.norm_topk_prob); then MC-MoE ODP with this block's threshold
+// (GGUF q1moe.odp_thresholds[layer]). ODP never prunes slot 0 nor tokens whose router entropy is
+// >= the odp_protect_quantile quantile of this call's tokens (torch.quantile, linear; >= 1 disables;
+// only applies when n_tokens > 1). Pruned slots move to the first zero expert with weight 0 and the
+// kept weights are rescaled to the original top-k sum.
+// Routed experts: TQ1_G128 stacks [E, out, in] with per-expert Hadamard signs, except experts with
+// expert_dense_slot[e] = k >= 0, which use row k of the dense F32 stacks (GGUF
+// blk.N.q1moe_dense_expert_ids / q1moe_ffn_*_exps_dense). expert_dense_slot may be NULL (all TQ1).
+// Shared expert: TQ1_G128 (shexp_dense = 0) or dense F32 (shexp_dense = 1), optional sigmoid gate.
 void q1moe_moe_forward_f32(
     int n_tokens,
     int hidden_size,
@@ -64,6 +76,7 @@ void q1moe_moe_forward_f32(
     const float* gate_res_proj,
     float gate_res_beta,
     float odp_threshold,
+    float odp_protect_quantile,
     const block_tq1_g128* gate_exps,
     const block_tq1_g128* up_exps,
     const block_tq1_g128* down_exps,
@@ -72,17 +85,27 @@ void q1moe_moe_forward_f32(
     const float* down_signs,
     int block_size_in,
     int block_size_inter,
+    const int32_t* expert_dense_slot,
+    const float* dense_gate_w,
+    const float* dense_up_w,
+    const float* dense_down_w,
     const float* const_proj_w,
     const float* const_proj_b,
     const float* const_vec,
     int has_shared_expert,
     int shexp_inter_size,
+    int shexp_dense,
     const block_tq1_g128* shexp_gate,
     const block_tq1_g128* shexp_up,
     const block_tq1_g128* shexp_down,
     const float* shexp_gate_signs,
     const float* shexp_up_signs,
     const float* shexp_down_signs,
+    int shexp_block_size_in,
+    int shexp_block_size_inter,
+    const float* shexp_gate_w,
+    const float* shexp_up_w,
+    const float* shexp_down_w,
     const float* shexp_gate_inp_w,
     float* out,
     float* out_router_logits,

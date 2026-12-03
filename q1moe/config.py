@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 import yaml
 
@@ -59,6 +59,8 @@ class MCMoEConfig:
     enabled: bool = True
     target_avg_bits: float = 1.85
     odp_threshold: float = 0.0
+    # Per-layer thresholds chosen by Auto-Feedback, keyed by str(layer_idx); saved with checkpoints.
+    layer_odp_thresholds: Optional[Dict[str, float]] = None
 
 
 @dataclass
@@ -76,7 +78,7 @@ class RetroTrainConfig:
     kd_weight: float = 1.0
     ce_weight: float = 0.0
     mode: str = "scales_and_router"
-    gradient_checkpointing: bool = False
+    gradient_checkpointing: bool = True  # ignored on XLA; without it full-model QAT OOMs on one GPU
 
 
 @dataclass
@@ -91,6 +93,14 @@ class AutoFeedbackConfig:
     skip_step_up: float = 0.05
     skip_step_down: float = 0.05
     min_entropy_ratio: float = 0.40
+    # Greedy-generate on held-out prompts each cycle (0 = off; needs a tokenizer). To pass the SLA a cycle must
+    # then stay under the absolute loop caps and within the margins of the first cycle that met them.
+    gen_eval_max_new_tokens: int = 0
+    gen_max_repeat_4gram: float = 0.10
+    gen_max_repeat_span: float = 16.0
+    gen_max_rep4_increase: float = 0.05
+    gen_max_span_increase: float = 8.0
+    gen_max_eos_rate_drop: float = 0.34
 
 
 @dataclass

@@ -365,6 +365,85 @@ void q1moe_gemv_tq1_g128(
     }
 }
 
+}  // extern "C"
+
+namespace {
+
+void gemv_f32(int out_features, int in_features, const float* w, const float* x, float* out) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out_features >= 256)
+#endif
+    for (int row = 0; row < out_features; ++row) {
+        const float* wr = w + static_cast<size_t>(row) * in_features;
+        float acc = 0.0f;
+        for (int c = 0; c < in_features; ++c) {
+            acc += wr[c] * x[c];
+        }
+        out[row] = acc;
+    }
+}
+
+// One SwiGLU FFN (routed or shared expert): TQ1_G128 in the Hadamard-rotated basis, or dense F32.
+struct SwiGLUView {
+    int inter = 0;
+    bool dense = false;
+    const block_tq1_g128* gate = nullptr;
+    const block_tq1_g128* up = nullptr;
+    const block_tq1_g128* down = nullptr;
+    const float* gate_signs = nullptr;
+    const float* up_signs = nullptr;
+    const float* down_signs = nullptr;
+    int bs_in = 1;
+    int bs_inter = 1;
+    const float* gate_w = nullptr;
+    const float* up_w = nullptr;
+    const float* down_w = nullptr;
+};
+
+struct SwiGLUScratch {
+    std::vector<float> x_gate, x_up, gate, up;
+    SwiGLUScratch(int hidden, int inter) : x_gate(hidden), x_up(hidden), gate(inter), up(inter) {}
+};
+
+void swiglu_forward(const SwiGLUView& v, int hidden, const float* xt, SwiGLUScratch& s, float* out) {
+    if (v.dense) {
+        gemv_f32(v.inter, hidden, v.gate_w, xt, s.gate.data());
+        gemv_f32(v.inter, hidden, v.up_w, xt, s.up.data());
+        for (int i = 0; i < v.inter; ++i) {
+            s.gate[i] = silu_f32(s.gate[i]) * s.up[i];
+        }
+        gemv_f32(hidden, v.inter, v.down_w, s.gate.data(), out);
+        return;
+    }
+    std::memcpy(s.x_gate.data(), xt, static_cast<size_t>(hidden) * sizeof(float));
+    std::memcpy(s.x_up.data(), xt, static_cast<size_t>(hidden) * sizeof(float));
+    q1moe_fwht_inplace(s.x_gate.data(), 1, hidden, v.gate_signs, v.bs_in);
+    q1moe_fwht_inplace(s.x_up.data(), 1, hidden, v.up_signs, v.bs_in);
+    q1moe_gemv_tq1_g128(v.inter, hidden, v.gate, s.x_gate.data(), nullptr, s.gate.data());
+    q1moe_gemv_tq1_g128(v.inter, hidden, v.up, s.x_up.data(), nullptr, s.up.data());
+    for (int i = 0; i < v.inter; ++i) {
+        s.gate[i] = silu_f32(s.gate[i]) * s.up[i];
+    }
+    q1moe_fwht_inplace(s.gate.data(), 1, v.inter, v.down_signs, v.bs_inter);
+    q1moe_gemv_tq1_g128(hidden, v.inter, v.down, s.gate.data(), nullptr, out);
+}
+
+// torch.quantile(values, q) with linear interpolation, mirroring ATen's float32 arithmetic.
+float quantile_linear(std::vector<float> values, float q) {
+    std::sort(values.begin(), values.end());
+    const float rank = q * static_cast<float>(values.size() - 1);
+    const size_t below = static_cast<size_t>(rank);
+    const size_t above = static_cast<size_t>(std::ceil(rank));
+    const float weight = rank - static_cast<float>(below);
+    const float lo = values[below];
+    const float hi = values[above];
+    return (std::abs(weight) < 0.5f) ? lo + weight * (hi - lo) : hi - (hi - lo) * (1.0f - weight);
+}
+
+}  // namespace
+
+extern "C" {
+
 void q1moe_moe_forward_f32(
     int n_tokens,
     int hidden_size,
@@ -383,6 +462,7 @@ void q1moe_moe_forward_f32(
     const float* gate_res_proj,
     float gate_res_beta,
     float odp_threshold,
+    float odp_protect_quantile,
     const block_tq1_g128* gate_exps,
     const block_tq1_g128* up_exps,
     const block_tq1_g128* down_exps,
@@ -391,17 +471,27 @@ void q1moe_moe_forward_f32(
     const float* down_signs,
     int block_size_in,
     int block_size_inter,
+    const int32_t* expert_dense_slot,
+    const float* dense_gate_w,
+    const float* dense_up_w,
+    const float* dense_down_w,
     const float* const_proj_w,
     const float* const_proj_b,
     const float* const_vec,
     int has_shared_expert,
     int shexp_inter_size,
+    int shexp_dense,
     const block_tq1_g128* shexp_gate,
     const block_tq1_g128* shexp_up,
     const block_tq1_g128* shexp_down,
     const float* shexp_gate_signs,
     const float* shexp_up_signs,
     const float* shexp_down_signs,
+    int shexp_block_size_in,
+    int shexp_block_size_inter,
+    const float* shexp_gate_w,
+    const float* shexp_up_w,
+    const float* shexp_down_w,
     const float* shexp_gate_inp_w,
     float* out,
     float* out_router_logits,
@@ -411,6 +501,7 @@ void q1moe_moe_forward_f32(
     const int total_choices = offset_zero + num_zero_experts;
     const int blocks_in = (hidden_size + QK_TQ1_G128 - 1) / QK_TQ1_G128;
     const int blocks_inter = (moe_inter_size + QK_TQ1_G128 - 1) / QK_TQ1_G128;
+    const size_t n_sel = static_cast<size_t>(n_tokens) * top_k;
 
     std::vector<int> zero_to_const_idx(std::max(num_zero_experts, 1), -1);
     int c_counter = 0;
@@ -420,27 +511,18 @@ void q1moe_moe_forward_f32(
         }
     }
 
-    int64_t total_skipped = 0;
+    // Pass 1: route every token first; ODP entropy protection is a quantile over the whole call.
+    std::vector<int> sel_idx(n_sel);
+    std::vector<float> sel_w(n_sel);
+    std::vector<float> entropy(n_tokens);
     std::vector<float> logits(total_choices);
     std::vector<float> probs(total_choices);
-    std::vector<int> topk_idx(top_k);
-    std::vector<float> topk_w(top_k);
-    std::vector<float> x_rot_gate(hidden_size);
-    std::vector<float> x_rot_up(hidden_size);
-    std::vector<float> gate_buf(moe_inter_size);
-    std::vector<float> up_buf(moe_inter_size);
-    std::vector<float> down_buf(hidden_size);
-    std::vector<float> sh_gate_buf(std::max(shexp_inter_size, 1));
-    std::vector<float> sh_up_buf(std::max(shexp_inter_size, 1));
-    std::vector<float> eff_ffn_w(num_ffn_experts, 0.0f);
-    std::vector<uint8_t> eff_ffn_active(num_ffn_experts, 0);
+    std::vector<int> order(total_choices);
 
     for (int t = 0; t < n_tokens; ++t) {
         const float* xt = x + static_cast<size_t>(t) * hidden_size;
-        float* ot = out + static_cast<size_t>(t) * hidden_size;
-        std::fill(ot, ot + hidden_size, 0.0f);
 
-        // 1. Router logits + optional MoE++ gating residual
+        // Router logits + optional MoE++ gating residual
         for (int m = 0; m < total_choices; ++m) {
             const float* rw = router_w + static_cast<size_t>(m) * hidden_size;
             float acc = (router_b != nullptr) ? router_b[m] : 0.0f;
@@ -466,7 +548,7 @@ void q1moe_moe_forward_f32(
             );
         }
 
-        // 2. Softmax & Top-K
+        // Softmax, router entropy, Top-K
         float max_l = logits[0];
         for (int m = 1; m < total_choices; ++m) {
             max_l = std::max(max_l, logits[m]);
@@ -478,11 +560,13 @@ void q1moe_moe_forward_f32(
             sum_exp += e;
         }
         float inv_sum = 1.0f / std::max(sum_exp, 1e-8f);
+        float ent = 0.0f;
         for (int m = 0; m < total_choices; ++m) {
             probs[m] *= inv_sum;
+            ent -= probs[m] * std::log(std::max(probs[m], 1e-8f));
         }
+        entropy[t] = ent;
 
-        std::vector<int> order(total_choices);
         for (int m = 0; m < total_choices; ++m) {
             order[m] = m;
         }
@@ -496,61 +580,126 @@ void q1moe_moe_forward_f32(
             }
         );
 
+        int* idx = sel_idx.data() + static_cast<size_t>(t) * top_k;
+        float* w = sel_w.data() + static_cast<size_t>(t) * top_k;
         float w_sum = 0.0f;
         for (int s = 0; s < top_k; ++s) {
-            topk_idx[s] = order[s];
-            topk_w[s] = probs[order[s]];
-            w_sum += topk_w[s];
+            idx[s] = order[s];
+            w[s] = probs[order[s]];
+            w_sum += w[s];
         }
         if (norm_topk_prob) {
             float inv_w = 1.0f / std::max(w_sum, 1e-8f);
             for (int s = 0; s < top_k; ++s) {
-                topk_w[s] *= inv_w;
+                w[s] *= inv_w;
             }
         }
+    }
 
-        // Optional MC-MoE ODP pruning on non-top-1 slots
-        if (odp_threshold > 0.0f && num_zero_experts > 0 && top_k > 1) {
-            float w0 = std::max(topk_w[0], 1e-8f);
+    // MC-MoE ODP: prune weak non-top-1 slots on tokens outside the high-entropy (protected) quantile.
+    if (odp_threshold > 0.0f && num_zero_experts > 0 && top_k > 1) {
+        float ent_thresh = 0.0f;
+        const bool protect = odp_protect_quantile < 1.0f && n_tokens > 1;
+        if (protect) {
+            ent_thresh = quantile_linear(entropy, std::max(0.0f, odp_protect_quantile));
+        }
+        for (int t = 0; t < n_tokens; ++t) {
+            if (protect && entropy[t] >= ent_thresh) {
+                continue;
+            }
+            int* idx = sel_idx.data() + static_cast<size_t>(t) * top_k;
+            float* w = sel_w.data() + static_cast<size_t>(t) * top_k;
+            const float w0 = std::max(w[0], 1e-8f);
+            float orig_sum = 0.0f;
+            for (int s = 0; s < top_k; ++s) orig_sum += w[s];
             bool pruned = false;
             for (int s = 1; s < top_k; ++s) {
-                if ((topk_w[s] / w0) < odp_threshold) {
-                    topk_idx[s] = offset_zero;
-                    topk_w[s] = 0.0f;
+                if ((w[s] / w0) < odp_threshold) {
+                    idx[s] = offset_zero;
+                    w[s] = 0.0f;
                     pruned = true;
                 }
             }
             if (pruned) {
-                float rem = 0.0f;
-                for (int s = 0; s < top_k; ++s) rem += topk_w[s];
-                float inv_rem = 1.0f / std::max(rem, 1e-8f);
-                for (int s = 0; s < top_k; ++s) topk_w[s] *= inv_rem;
+                float kept = 0.0f;
+                for (int s = 0; s < top_k; ++s) kept += w[s];
+                const float scale = orig_sum / std::max(kept, 1e-8f);
+                for (int s = 0; s < top_k; ++s) w[s] *= scale;
             }
         }
+    }
 
-        // 3. Dispatch Zero-Computation Experts & accumulate FFN expert weights
+    // Pass 2: dispatch zero-computation experts, routed FFN experts and the shared expert.
+    auto routed_view = [&](int e) {
+        SwiGLUView v;
+        v.inter = moe_inter_size;
+        v.bs_in = block_size_in;
+        v.bs_inter = block_size_inter;
+        const int slot = (expert_dense_slot != nullptr) ? expert_dense_slot[e] : -1;
+        if (slot >= 0) {
+            v.dense = true;
+            v.gate_w = dense_gate_w + static_cast<size_t>(slot) * moe_inter_size * hidden_size;
+            v.up_w = dense_up_w + static_cast<size_t>(slot) * moe_inter_size * hidden_size;
+            v.down_w = dense_down_w + static_cast<size_t>(slot) * hidden_size * moe_inter_size;
+        } else {
+            v.gate = gate_exps + static_cast<size_t>(e) * moe_inter_size * blocks_in;
+            v.up = up_exps + static_cast<size_t>(e) * moe_inter_size * blocks_in;
+            v.down = down_exps + static_cast<size_t>(e) * hidden_size * blocks_inter;
+            v.gate_signs = gate_signs ? (gate_signs + static_cast<size_t>(e) * hidden_size) : nullptr;
+            v.up_signs = up_signs ? (up_signs + static_cast<size_t>(e) * hidden_size) : nullptr;
+            v.down_signs = down_signs ? (down_signs + static_cast<size_t>(e) * moe_inter_size) : nullptr;
+        }
+        return v;
+    };
+
+    SwiGLUView shared_view;
+    if (has_shared_expert && shexp_inter_size > 0) {
+        shared_view.inter = shexp_inter_size;
+        shared_view.dense = shexp_dense != 0;
+        shared_view.gate = shexp_gate;
+        shared_view.up = shexp_up;
+        shared_view.down = shexp_down;
+        shared_view.gate_signs = shexp_gate_signs;
+        shared_view.up_signs = shexp_up_signs;
+        shared_view.down_signs = shexp_down_signs;
+        shared_view.bs_in = shexp_block_size_in;
+        shared_view.bs_inter = shexp_block_size_inter;
+        shared_view.gate_w = shexp_gate_w;
+        shared_view.up_w = shexp_up_w;
+        shared_view.down_w = shexp_down_w;
+    }
+
+    int64_t total_skipped = 0;
+    SwiGLUScratch scratch(hidden_size, std::max(moe_inter_size, std::max(shexp_inter_size, 1)));
+    std::vector<float> ffn_out(hidden_size);
+    std::vector<float> eff_ffn_w(num_ffn_experts, 0.0f);
+    std::vector<uint8_t> eff_ffn_active(num_ffn_experts, 0);
+
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* xt = x + static_cast<size_t>(t) * hidden_size;
+        float* ot = out + static_cast<size_t>(t) * hidden_size;
+        std::fill(ot, ot + hidden_size, 0.0f);
+        const int* idx = sel_idx.data() + static_cast<size_t>(t) * top_k;
+        const float* sw_t = sel_w.data() + static_cast<size_t>(t) * top_k;
+
         std::fill(eff_ffn_w.begin(), eff_ffn_w.end(), 0.0f);
         std::fill(eff_ffn_active.begin(), eff_ffn_active.end(), 0);
         bool any_ffn = false;
 
         for (int s = 0; s < top_k; ++s) {
-            int choice = topk_idx[s];
-            float w = topk_w[s];
+            int choice = idx[s];
+            float w = sw_t[s];
             if (choice >= offset_zero) {
                 int z_idx = choice - offset_zero;
                 int z_type = zero_types[z_idx];
-                if (z_type == 0) {
-                    // ZERO expert: 0 FLOPs
-                    total_skipped += 1;
-                } else if (z_type == 1) {
+                total_skipped += 1;
+                if (z_type == 1) {
                     // COPY expert: identity skip
-                    total_skipped += 1;
                     for (int d = 0; d < hidden_size; ++d) {
                         ot[d] += w * xt[d];
                     }
-                } else {
+                } else if (z_type == 2) {
                     // CONSTANT expert: alpha_0 * x + alpha_1 * v
-                    total_skipped += 1;
                     int c_id = zero_to_const_idx[z_idx];
                     const float* cpw = const_proj_w + static_cast<size_t>(c_id) * 2 * hidden_size;
                     const float* cpb = const_proj_b + static_cast<size_t>(c_id) * 2;
@@ -567,6 +716,7 @@ void q1moe_moe_forward_f32(
                         ot[d] += w * (a0 * xt[d] + a1 * cv[d]);
                     }
                 }
+                // ZERO expert (type 0): 0 FLOPs
             } else {
                 any_ffn = true;
                 int phys_e = (tc_enabled && choice >= num_ffn_experts) ? (choice - num_ffn_experts) : choice;
@@ -575,100 +725,28 @@ void q1moe_moe_forward_f32(
                     eff_ffn_w[phys_e] += signed_w;
                     eff_ffn_active[phys_e] = 1;
                 } else {
-                    // Execute directly if merge disabled
-                    std::memcpy(x_rot_gate.data(), xt, static_cast<size_t>(hidden_size) * sizeof(float));
-                    std::memcpy(x_rot_up.data(), xt, static_cast<size_t>(hidden_size) * sizeof(float));
-                    q1moe_fwht_inplace(
-                        x_rot_gate.data(), 1, hidden_size,
-                        gate_signs ? (gate_signs + static_cast<size_t>(phys_e) * hidden_size) : nullptr,
-                        block_size_in
-                    );
-                    q1moe_fwht_inplace(
-                        x_rot_up.data(), 1, hidden_size,
-                        up_signs ? (up_signs + static_cast<size_t>(phys_e) * hidden_size) : nullptr,
-                        block_size_in
-                    );
-                    const block_tq1_g128* wg = gate_exps + static_cast<size_t>(phys_e) * moe_inter_size * blocks_in;
-                    const block_tq1_g128* wu = up_exps + static_cast<size_t>(phys_e) * moe_inter_size * blocks_in;
-                    const block_tq1_g128* wd = down_exps + static_cast<size_t>(phys_e) * hidden_size * blocks_inter;
-                    q1moe_gemv_tq1_g128(moe_inter_size, hidden_size, wg, x_rot_gate.data(), nullptr, gate_buf.data());
-                    q1moe_gemv_tq1_g128(moe_inter_size, hidden_size, wu, x_rot_up.data(), nullptr, up_buf.data());
-                    for (int i = 0; i < moe_inter_size; ++i) {
-                        gate_buf[i] = silu_f32(gate_buf[i]) * up_buf[i];
-                    }
-                    q1moe_fwht_inplace(
-                        gate_buf.data(), 1, moe_inter_size,
-                        down_signs ? (down_signs + static_cast<size_t>(phys_e) * moe_inter_size) : nullptr,
-                        block_size_inter
-                    );
-                    q1moe_gemv_tq1_g128(hidden_size, moe_inter_size, wd, gate_buf.data(), nullptr, down_buf.data());
+                    swiglu_forward(routed_view(phys_e), hidden_size, xt, scratch, ffn_out.data());
                     for (int d = 0; d < hidden_size; ++d) {
-                        ot[d] += signed_w * down_buf[d];
+                        ot[d] += signed_w * ffn_out[d];
                     }
                 }
             }
         }
 
-        // 4. Merged TC-MoE FFN execution (at most once per active physical expert)
+        // Merged TC-MoE FFN execution (at most once per active physical expert)
         if (any_ffn && merge_opposite_signs) {
             for (int e = 0; e < num_ffn_experts; ++e) {
-                if (!eff_ffn_active[e]) continue;
-                float sw = eff_ffn_w[e];
-                if (sw == 0.0f) continue;
-
-                std::memcpy(x_rot_gate.data(), xt, static_cast<size_t>(hidden_size) * sizeof(float));
-                std::memcpy(x_rot_up.data(), xt, static_cast<size_t>(hidden_size) * sizeof(float));
-                q1moe_fwht_inplace(
-                    x_rot_gate.data(), 1, hidden_size,
-                    gate_signs ? (gate_signs + static_cast<size_t>(e) * hidden_size) : nullptr,
-                    block_size_in
-                );
-                q1moe_fwht_inplace(
-                    x_rot_up.data(), 1, hidden_size,
-                    up_signs ? (up_signs + static_cast<size_t>(e) * hidden_size) : nullptr,
-                    block_size_in
-                );
-                const block_tq1_g128* wg = gate_exps + static_cast<size_t>(e) * moe_inter_size * blocks_in;
-                const block_tq1_g128* wu = up_exps + static_cast<size_t>(e) * moe_inter_size * blocks_in;
-                const block_tq1_g128* wd = down_exps + static_cast<size_t>(e) * hidden_size * blocks_inter;
-
-                q1moe_gemv_tq1_g128(moe_inter_size, hidden_size, wg, x_rot_gate.data(), nullptr, gate_buf.data());
-                q1moe_gemv_tq1_g128(moe_inter_size, hidden_size, wu, x_rot_up.data(), nullptr, up_buf.data());
-                for (int i = 0; i < moe_inter_size; ++i) {
-                    gate_buf[i] = silu_f32(gate_buf[i]) * up_buf[i];
-                }
-                q1moe_fwht_inplace(
-                    gate_buf.data(), 1, moe_inter_size,
-                    down_signs ? (down_signs + static_cast<size_t>(e) * moe_inter_size) : nullptr,
-                    block_size_inter
-                );
-                q1moe_gemv_tq1_g128(hidden_size, moe_inter_size, wd, gate_buf.data(), nullptr, down_buf.data());
+                if (!eff_ffn_active[e] || eff_ffn_w[e] == 0.0f) continue;
+                swiglu_forward(routed_view(e), hidden_size, xt, scratch, ffn_out.data());
                 for (int d = 0; d < hidden_size; ++d) {
-                    ot[d] += sw * down_buf[d];
+                    ot[d] += eff_ffn_w[e] * ffn_out[d];
                 }
             }
         }
 
-        // 5. Optional Shared Expert (Qwen1.5-MoE)
+        // Optional shared expert (Qwen1.5-MoE), sigmoid-gated
         if (has_shared_expert && shexp_inter_size > 0) {
-            const int sh_block_inter = 128;
-            int sh_b_inter = sh_block_inter;
-            while (sh_b_inter > 1 && (shexp_inter_size % sh_b_inter) != 0) {
-                sh_b_inter >>= 1;
-            }
-            std::memcpy(x_rot_gate.data(), xt, static_cast<size_t>(hidden_size) * sizeof(float));
-            std::memcpy(x_rot_up.data(), xt, static_cast<size_t>(hidden_size) * sizeof(float));
-            q1moe_fwht_inplace(x_rot_gate.data(), 1, hidden_size, shexp_gate_signs, block_size_in);
-            q1moe_fwht_inplace(x_rot_up.data(), 1, hidden_size, shexp_up_signs, block_size_in);
-
-            q1moe_gemv_tq1_g128(shexp_inter_size, hidden_size, shexp_gate, x_rot_gate.data(), nullptr, sh_gate_buf.data());
-            q1moe_gemv_tq1_g128(shexp_inter_size, hidden_size, shexp_up, x_rot_up.data(), nullptr, sh_up_buf.data());
-            for (int i = 0; i < shexp_inter_size; ++i) {
-                sh_gate_buf[i] = silu_f32(sh_gate_buf[i]) * sh_up_buf[i];
-            }
-            q1moe_fwht_inplace(sh_gate_buf.data(), 1, shexp_inter_size, shexp_down_signs, sh_b_inter);
-            q1moe_gemv_tq1_g128(hidden_size, shexp_inter_size, shexp_down, sh_gate_buf.data(), nullptr, down_buf.data());
-
+            swiglu_forward(shared_view, hidden_size, xt, scratch, ffn_out.data());
             float sh_scale = 1.0f;
             if (shexp_gate_inp_w != nullptr) {
                 float s_dot = 0.0f;
@@ -678,7 +756,7 @@ void q1moe_moe_forward_f32(
                 sh_scale = 1.0f / (1.0f + std::exp(-s_dot));
             }
             for (int d = 0; d < hidden_size; ++d) {
-                ot[d] += sh_scale * down_buf[d];
+                ot[d] += sh_scale * ffn_out[d];
             }
         }
     }

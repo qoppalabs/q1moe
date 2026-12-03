@@ -12,10 +12,45 @@ from pathlib import Path
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 
-def _build_calibration_batches(model_id: str, batch_size: int = 2, seq_len: int = 128):
-    from q1moe.calib_data import build_chatml_calibration_batches
+def _build_calibration_batches(model_id: str, batch_size: int = 2, seq_len: int = 128, calib_jsonl: str | None = None):
+    from q1moe.calib_data import build_chatml_calibration_batches, load_chat_jsonl
 
-    return build_chatml_calibration_batches(model_id, batch_size=batch_size, seq_len=seq_len)
+    extra = load_chat_jsonl(calib_jsonl) if calib_jsonl else None
+    if extra:
+        print(f"[q1moe] Calibration: built-in set + {len(extra)} conversations from {calib_jsonl}", flush=True)
+    return build_chatml_calibration_batches(model_id, batch_size=batch_size, seq_len=seq_len, extra_conversations=extra)
+
+
+def _generation_kwargs(model, tok, max_new_tokens: int, temperature: float, repetition_penalty: float | None = None) -> dict:
+    """Stop on every end-of-turn id and decode greedily unless a temperature is given."""
+    gen_cfg = getattr(model, "generation_config", None)
+    eos = getattr(gen_cfg, "eos_token_id", None)
+    eos_ids = list(eos) if isinstance(eos, (list, tuple)) else ([eos] if eos is not None else [])
+    if tok.eos_token_id is not None and tok.eos_token_id not in eos_ids:
+        eos_ids.append(tok.eos_token_id)  # chat tokenizers use the end-of-turn token (<|im_end|>)
+    kwargs: dict = {"max_new_tokens": max_new_tokens}
+    if eos_ids:
+        kwargs["eos_token_id"] = eos_ids
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else (eos_ids[0] if eos_ids else None)
+    if pad_id is not None:
+        kwargs["pad_token_id"] = pad_id
+    if repetition_penalty is not None:
+        kwargs["repetition_penalty"] = repetition_penalty
+    if temperature > 0:
+        kwargs.update(do_sample=True, temperature=temperature)
+    else:
+        # Clear the base model's sampling defaults so greedy decoding does not warn.
+        kwargs.update(do_sample=False, temperature=None, top_p=None, top_k=None)
+    return kwargs
+
+
+def _gen_eval_tokenizer(model_id: str, max_new_tokens: int):
+    """Tokenizer for Auto-Feedback's held-out generation check, or None when it is disabled."""
+    if max_new_tokens <= 0:
+        return None
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(model_id)
 
 
 def _run_unseen_sanity_check(model_id: str, model, device, max_new_tokens: int = 80) -> str:
@@ -31,7 +66,7 @@ def _run_unseen_sanity_check(model_id: str, model, device, max_new_tokens: int =
     inputs = tok(prompt, return_tensors="pt").to(device)
     model.eval()
     with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        out = model.generate(**inputs, **_generation_kwargs(model, tok, max_new_tokens, temperature=0.0))
     return tok.decode(out[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True).strip()
 
 
@@ -76,6 +111,17 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
+    # Fail before loading anything: these flags are only read on the streaming teacher-cache path.
+    if args.save_teacher_cache and not args.streaming:
+        print("[q1moe] error: --save-teacher-cache requires --streaming.", file=sys.stderr)
+        return 2
+    if args.calib_jsonl and not args.save_teacher_cache:
+        print(
+            "[q1moe] error: --calib-jsonl only feeds the teacher cache; add --streaming --save-teacher-cache.",
+            file=sys.stderr,
+        )
+        return 2
+
     import torch
     from q1moe.config import Q1MoEConfig
     from q1moe.models.converter import (
@@ -93,6 +139,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
                 args.model,
                 batch_size=cfg.retro_train.batch_size,
                 seq_len=cfg.retro_train.seq_len,
+                calib_jsonl=args.calib_jsonl,
             )
             _model, report, cache = stream_convert_hf_checkpoint(
                 args.model,
@@ -126,6 +173,13 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     return 0
 
 
+def _enable_gradient_checkpointing(model, cfg) -> None:
+    """Match run-all: checkpointing on GPU/CPU (else full-model QAT OOMs), off on XLA."""
+    from q1moe.device import is_xla_device
+
+    cfg.retro_train.gradient_checkpointing = not is_xla_device(next(model.parameters()).device)
+
+
 def _cmd_retro_train(args: argparse.Namespace) -> int:
     from q1moe.models.converter import (
         load_converted_q1moe_checkpoint,
@@ -137,6 +191,7 @@ def _cmd_retro_train(args: argparse.Namespace) -> int:
 
     path = check_checkpoint_path(Path(args.out) / "retro_train_state.pt", args.resume_training)
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device=args.device)
+    _enable_gradient_checkpointing(model, cfg)
     cache = TeacherDistillationCache.load(args.cache)
     trainer = RetroTrainer(model, cfg)
     metrics = trainer.train(
@@ -163,8 +218,10 @@ def _cmd_auto_feedback(args: argparse.Namespace) -> int:
     out_dir = Path(args.out)
     path = check_checkpoint_path(out_dir / "auto_feedback_state.pt", args.resume_training)
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device=args.device)
+    _enable_gradient_checkpointing(model, cfg)
     cache = TeacherDistillationCache.load(args.cache)
-    af = AutoFeedbackPipeline(model, cfg)
+    cfg.auto_feedback.gen_eval_max_new_tokens = args.gen_eval_tokens
+    af = AutoFeedbackPipeline(model, cfg, tokenizer=_gen_eval_tokenizer(cfg.base_model_id, args.gen_eval_tokens))
     if args.cycles is not None:
         cfg.auto_feedback.max_cycles = args.cycles
     report = af.run(cache, steps_per_cycle=args.steps_per_cycle, checkpoint_path=path, resume=args.resume_training)
@@ -241,6 +298,13 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
 
     if (not args.force_reconvert) and (init_dir / "q1moe_model.pt").exists() and cache_path.exists():
         print(f"[q1moe] Stage 1/3: Resuming from existing checkpoint {init_dir} and {cache_path}...", flush=True)
+        if args.calib_jsonl:
+            print(
+                f"[q1moe] warning: --calib-jsonl ignored; reusing {cache_path}. "
+                "Pass --force-reconvert to rebuild the teacher cache with it.",
+                file=sys.stderr,
+                flush=True,
+            )
         model, loaded_cfg = load_converted_q1moe_checkpoint(init_dir, device="cpu")
         cfg = loaded_cfg
         cfg.retro_train.gradient_checkpointing = not xla_mode
@@ -253,6 +317,7 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
             args.model,
             batch_size=cfg.retro_train.batch_size,
             seq_len=cfg.retro_train.seq_len,
+            calib_jsonl=args.calib_jsonl,
         )
         print(f"[q1moe] Stage 1/3: Streaming conversion + teacher cache ({args.model})...", flush=True)
         model, conv_report, cache = stream_convert_hf_checkpoint(
@@ -269,7 +334,8 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
 
     print("[q1moe] Stage 2/3: Running Auto-Feedback + Retro-Training...", flush=True)
     model = model.to(target_dev)
-    af = AutoFeedbackPipeline(model, cfg)
+    cfg.auto_feedback.gen_eval_max_new_tokens = args.gen_eval_tokens
+    af = AutoFeedbackPipeline(model, cfg, tokenizer=_gen_eval_tokenizer(args.model, args.gen_eval_tokens))
     af_report = af.run(cache=cache, steps_per_cycle=args.steps_per_cycle)
     af_report.save_json(tuned_dir / "auto_feedback_report.json")
     save_converted_q1moe_checkpoint(model, cfg, tuned_dir)
@@ -333,14 +399,14 @@ def _load_gguf_for_inference(args: argparse.Namespace):
     return model, tok, dev
 
 
-def _chat_generate(model, tok, dev, messages, max_new_tokens, temperature, streamer=None) -> str:
+def _chat_generate(
+    model, tok, dev, messages, max_new_tokens, temperature, streamer=None, repetition_penalty=None
+) -> str:
     import torch
 
     prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     inputs = tok(prompt, return_tensors="pt").to(dev)
-    gen_kwargs = {"max_new_tokens": max_new_tokens, "do_sample": temperature > 0}
-    if temperature > 0:
-        gen_kwargs["temperature"] = temperature
+    gen_kwargs = _generation_kwargs(model, tok, max_new_tokens, temperature, repetition_penalty)
     if streamer is not None:
         gen_kwargs["streamer"] = streamer
     with torch.no_grad():
@@ -359,7 +425,9 @@ def _cmd_chat(args: argparse.Namespace) -> int:
 
     if args.prompt:
         messages.append({"role": "user", "content": args.prompt})
-        _chat_generate(model, tok, dev, messages, args.max_new_tokens, args.temperature, streamer)
+        _chat_generate(
+            model, tok, dev, messages, args.max_new_tokens, args.temperature, streamer, args.repetition_penalty
+        )
         print()
         return 0
 
@@ -373,7 +441,9 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             break
         messages.append({"role": "user", "content": user})
         print("q1moe> ", end="", flush=True)
-        reply = _chat_generate(model, tok, dev, messages, args.max_new_tokens, args.temperature, streamer)
+        reply = _chat_generate(
+            model, tok, dev, messages, args.max_new_tokens, args.temperature, streamer, args.repetition_penalty
+        )
         messages.append({"role": "assistant", "content": reply})
     return 0
 
@@ -416,6 +486,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                     req.get("messages", []),
                     int(req.get("max_tokens", args.max_new_tokens)),
                     float(req.get("temperature", 0.0)),
+                    repetition_penalty=args.repetition_penalty,
                 )
             self._send(
                 200,
@@ -436,6 +507,26 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_diagnose(args: argparse.Namespace) -> int:
+    from q1moe.pipelines.diagnose import run_diagnosis
+
+    prompts = None
+    if args.prompts_file:
+        prompts = [ln.strip() for ln in Path(args.prompts_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    run_diagnosis(
+        args.hf_model,
+        checkpoint=args.checkpoint,
+        gguf=args.gguf,
+        backends=args.backends.split(",") if args.backends else None,
+        prompts=prompts,
+        max_new_tokens=args.max_new_tokens,
+        repetition_penalty=args.repetition_penalty,
+        device=args.device,
+        out_path=args.out,
+    )
+    return 0
+
+
 def _cmd_bench(_args: argparse.Namespace) -> int:
     from q1moe.export.ctypes_bridge import ensure_cpp_built
 
@@ -445,6 +536,17 @@ def _cmd_bench(_args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"Benchmark binary missing: {bench_bin}")
     res = subprocess.run([str(bench_bin)], check=False)
     return int(res.returncode)
+
+
+GEN_EVAL_HELP = (
+    "Greedy tokens per held-out prompt for the per-cycle loop check (distinct-1/2, 4-gram repeat, max "
+    "token run / repeated span, EOS rate); looping or regressing cycles fail the SLA. 0 disables; skipped on TPU"
+)
+
+CALIB_JSONL_HELP = (
+    'Extra calibration/distillation chats, one {"messages": [{"role": ..., "content": ...}]} per line '
+    "(added to the 32 built-in chats; set retro_train.seq_len via --config for long chats)"
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -463,6 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--streaming", action="store_true")
     p_conv.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_conv.add_argument("--save-teacher-cache", default=None)
+    p_conv.add_argument("--calib-jsonl", default=None, help=CALIB_JSONL_HELP)
     p_conv.add_argument("--keep-shards", action="store_true")
     p_conv.set_defaults(func=_cmd_convert)
 
@@ -484,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_af.add_argument("--steps-per-cycle", type=int, default=None)
     p_af.add_argument("--resume-training", action="store_true", help="Resume from --out/auto_feedback_state.pt")
     p_af.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
+    p_af.add_argument("--gen-eval-tokens", type=int, default=64, help=GEN_EVAL_HELP)
     p_af.set_defaults(func=_cmd_auto_feedback)
 
     p_gguf = sub.add_parser("export-gguf", help="Export converted checkpoint to GGUF v3")
@@ -501,9 +605,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--cycles", type=int, default=3)
     p_all.add_argument("--steps-per-cycle", type=int, default=25)
     p_all.add_argument("--mode", choices=["q1moe_native", "stock_compat"], default="q1moe_native")
+    p_all.add_argument("--calib-jsonl", default=None, help=CALIB_JSONL_HELP)
+    p_all.add_argument("--gen-eval-tokens", type=int, default=64, help=GEN_EVAL_HELP)
     p_all.add_argument("--keep-shards", action="store_true")
     p_all.add_argument("--force-reconvert", action="store_true")
     p_all.set_defaults(func=_cmd_run_all)
+
+    p_diag = sub.add_parser(
+        "diagnose",
+        help="Same prompts through base HF / converted / GGUF / C++ backends: loops, stop reasons, parity",
+    )
+    p_diag.add_argument("--hf-model", required=True, help="Base model id or dir (tokenizer, config, 'hf' backend)")
+    p_diag.add_argument("--checkpoint", default=None, help="Converted checkpoint dir ('converted' backend)")
+    p_diag.add_argument("--gguf", default=None, help="q1moe_native GGUF ('gguf' and 'cpp' backends)")
+    p_diag.add_argument(
+        "--backends", default=None, help="Comma list from hf,converted,gguf,cpp (default: all with inputs given)"
+    )
+    p_diag.add_argument("--prompts-file", default=None, help="One user prompt per line (default: held-out set)")
+    p_diag.add_argument("--max-new-tokens", type=int, default=64)
+    p_diag.add_argument("--repetition-penalty", type=float, default=None, help="Override for every backend")
+    p_diag.add_argument("--device", default="auto", help="auto, cuda, or cpu (the cpp backend always runs on CPU)")
+    p_diag.add_argument("--out", default="diagnose_report.json")
+    p_diag.set_defaults(func=_cmd_diagnose)
 
     p_bench = sub.add_parser("bench", help="Run C++ TQ1_G128 + MoE++ Zero-Compute benchmark")
     p_bench.add_argument("--cpp", action="store_true")
@@ -518,6 +641,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--device", default="auto", help="auto, cuda, or cpu")
         p.add_argument("--hf-model", default=None, help="Config/tokenizer source (default: base model id in the GGUF)")
         p.add_argument("--max-new-tokens", type=int, default=256)
+        p.add_argument(
+            "--repetition-penalty",
+            type=float,
+            default=None,
+            help="Override the base model's repetition penalty (Qwen1.5 chat: 1.05); raise to ~1.1 if replies loop",
+        )
         if name == "chat":
             p.add_argument("--prompt", default=None, help="One-shot prompt (omit for interactive chat)")
             p.add_argument("--system", default=None)

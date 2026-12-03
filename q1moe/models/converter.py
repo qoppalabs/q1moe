@@ -7,7 +7,7 @@ import shutil
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -38,14 +38,19 @@ class Q1MoERuntimeTracker:
     def __init__(self) -> None:
         self._layer_logits: Dict[int, torch.Tensor] = {}
         self._router_outputs_by_layer: Dict[int, RouterOutput] = {}
+        # Flattened [B*T] attention mask of the current forward; routers ignore it on a shape mismatch
+        # (KV-cache decode steps). Kept until the next forward so checkpoint recomputation sees it too.
+        self.token_mask: Optional[torch.Tensor] = None
 
     @property
     def router_outputs(self) -> List[RouterOutput]:
         return [self._router_outputs_by_layer[idx] for idx in sorted(self._router_outputs_by_layer)]
 
-    def reset(self) -> None:
+    def reset(self, attention_mask: Optional[torch.Tensor] = None) -> None:
         self._layer_logits.clear()
         self._router_outputs_by_layer.clear()
+        is_2d = isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 2
+        self.token_mask = attention_mask.reshape(-1) if is_2d else None
 
     def get_prev_logits(self, layer_idx: int) -> Optional[torch.Tensor]:
         return self._layer_logits.get(layer_idx - 1)
@@ -58,6 +63,10 @@ class Q1MoERuntimeTracker:
         detached = router_out.logits.detach()
         self._layer_logits[layer_idx] = detached
         self._router_outputs_by_layer[layer_idx] = router_out
+
+    def record_logits(self, layer_idx: int, logits: torch.Tensor) -> None:
+        """Gating-residual input only (C++ runtime path: no RouterOutput telemetry)."""
+        self._layer_logits.setdefault(layer_idx, logits.detach())
 
     def summary(self) -> Dict[str, float]:
         outs = self.router_outputs
@@ -78,7 +87,9 @@ class Q1MoERuntimeTracker:
 def attach_tracker_reset_hook(model: nn.Module, tracker: Q1MoERuntimeTracker) -> None:
     if getattr(model, "_q1moe_reset_hook", None) is not None:
         model._q1moe_reset_hook.remove()
-    handle = model.register_forward_pre_hook(lambda _mod, _args, _kwargs=None: tracker.reset())
+    handle = model.register_forward_pre_hook(
+        lambda _mod, _args, kwargs: tracker.reset(kwargs.get("attention_mask")), with_kwargs=True
+    )
     model._q1moe_reset_hook = handle
     model.q1moe_tracker = tracker
 
@@ -90,6 +101,30 @@ def install_runtime_tracker(model: nn.Module, blocks: List[Q1MoESparseBlock]) ->
         block._runtime_tracker = tracker
     attach_tracker_reset_hook(model, tracker)
     return tracker
+
+
+def attach_generation_config(model: nn.Module, *sources: Any) -> None:
+    """Use the first available generation_config.json (stop ids, pad id, repetition penalty).
+
+    Models built with from_config() only get defaults derived from config.json, which drops the
+    chat model's extra stop ids and repetition penalty and makes greedy replies loop and run long.
+    """
+    from transformers import GenerationConfig
+
+    errors = []
+    for src in sources:
+        if src is None:
+            continue
+        try:
+            model.generation_config = GenerationConfig.from_pretrained(str(src))
+            return
+        except Exception as exc:  # noqa: BLE001 - missing file / offline: keep the config-derived defaults
+            errors.append(f"{src}: {type(exc).__name__}")
+    warnings.warn(
+        "No generation_config.json loaded; using config.json defaults (chat stop ids and repetition "
+        f"penalty may be missing). Tried: {errors or 'no sources'}",
+        stacklevel=2,
+    )
 
 
 def materialize_meta_buffers(model: nn.Module, hf_config: Any) -> None:
@@ -293,7 +328,7 @@ def _convert_single_moe_layer(
         shared_expert_gate=shared_gate,
         merge_opposite_signs=cfg.tc_moe.merge_opposite_signs,
         return_tuple=spec.mlp_returns_tuple,
-        odp_threshold=cfg.mc_moe.odp_threshold if cfg.mc_moe.enabled else 0.0,
+        odp_threshold=_initial_odp_threshold(cfg, spec.layer_idx),
     )
 
 
@@ -542,11 +577,21 @@ def save_converted_q1moe_checkpoint(
     """Save converted Q1MoE model state_dict, q1moe_config.json, and HF config."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    # Auto-Feedback tunes ODP per layer; these plain attributes are not part of the state_dict.
+    blocks = [m for m in model.modules() if isinstance(m, Q1MoESparseBlock)]
+    if blocks:
+        cfg.mc_moe.layer_odp_thresholds = {str(b.layer_idx): float(b.odp_threshold) for b in blocks}
     cfg.save(out / "q1moe_config.json")
     if hf_config is not None and hasattr(hf_config, "save_pretrained"):
         hf_config.save_pretrained(out)
     elif getattr(model, "config", None) is not None and hasattr(model.config, "save_pretrained"):
         model.config.save_pretrained(out)
+    gen_cfg = getattr(model, "generation_config", None)
+    if gen_cfg is not None:
+        try:
+            gen_cfg.save_pretrained(out)
+        except ValueError as exc:  # transformers refuses to save configs that fail validation
+            warnings.warn(f"generation_config.json not saved: {exc}", stacklevel=2)
     torch.save(model.state_dict(), out / "q1moe_model.pt")
     return out
 
@@ -567,6 +612,37 @@ def _empty_ternary(
         ste_mode=t.ste_mode,
         random_signs=t.random_signs,
     )
+
+
+def match_saved_dense_projections(model: nn.Module, saved_keys: Iterable[str]) -> None:
+    """Swap ternary shells for dense nn.Linear wherever the saved state holds a dense weight.
+
+    Mixed-precision conversion keeps protected experts dense, but loader shells start all-ternary.
+    Also allocates latent_weight shells for layers saved with live STE latents (ternary.ste_mode).
+    """
+    keys = set(saved_keys)
+    for name, mod in list(model.named_modules()):
+        if not isinstance(mod, TernaryG128Linear):
+            continue
+        if f"{name}.latent_weight" in keys:
+            mod.latent_weight = nn.Parameter(
+                torch.empty((mod.out_features, mod.in_features), device="meta"), requires_grad=False
+            )
+            mod.ste_mode = True
+        if f"{name}.weight" not in keys or f"{name}.packed_trits" in keys:
+            continue
+        parent_name, _, attr = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        dense = nn.Linear(mod.in_features, mod.out_features, bias=f"{name}.bias" in keys, device="meta")
+        setattr(parent, attr, dense)
+
+
+def _initial_odp_threshold(cfg: Q1MoEConfig, layer_idx: int) -> float:
+    """Per-layer ODP threshold saved by Auto-Feedback, else the global config value."""
+    if not cfg.mc_moe.enabled:
+        return 0.0
+    per_layer = cfg.mc_moe.layer_odp_thresholds or {}
+    return float(per_layer.get(str(layer_idx), cfg.mc_moe.odp_threshold))
 
 
 def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESparseBlock:
@@ -620,7 +696,7 @@ def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESp
         shared_expert_gate=shared_gate,
         merge_opposite_signs=cfg.tc_moe.merge_opposite_signs,
         return_tuple=spec.mlp_returns_tuple,
-        odp_threshold=cfg.mc_moe.odp_threshold if cfg.mc_moe.enabled else 0.0,
+        odp_threshold=_initial_odp_threshold(cfg, spec.layer_idx),
     )
 
 
@@ -672,6 +748,7 @@ def load_converted_q1moe_checkpoint(
                         ),
                     )
 
+    match_saved_dense_projections(model, state_dict.keys())
     model.load_state_dict(state_dict, strict=True, assign=True)
     del state_dict
 
@@ -680,6 +757,7 @@ def load_converted_q1moe_checkpoint(
 
     materialize_meta_buffers(model, hf_cfg)
     install_runtime_tracker(model, blocks)
+    attach_generation_config(model, ckpt if (ckpt / "generation_config.json").exists() else cfg.base_model_id)
     target_dev = resolve_device(device)
     return model.to(target_dev), cfg
 
@@ -805,6 +883,7 @@ def stream_convert_hf_checkpoint(
 
         with init_empty_weights():
             model = AutoModelForCausalLM.from_config(hf_cfg)
+        attach_generation_config(model, source.local_dir)
 
         layers = find_decoder_layers(model)
         num_layers = len(layers)

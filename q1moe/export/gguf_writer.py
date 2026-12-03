@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -33,6 +33,7 @@ GGUF_TYPE_UINT64 = 10
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q8_0 = 8
+GGML_TYPE_I32 = 26
 GGML_TYPE_TQ1_G128 = 41  # Q1MoE custom 1.75 bpw block_tq1_g128 (28 bytes / 128 weights)
 
 
@@ -53,7 +54,8 @@ class _TensorRecord:
     name: str
     dims_ggml: Tuple[int, ...]  # reversed from PyTorch shape
     ggml_type: int
-    data: bytes
+    data: Union[bytes, Callable[[], bytes]]  # callables are serialized only while writing
+    nbytes: int
     offset: int = 0
 
 
@@ -80,15 +82,27 @@ class GGUFWriter:
     def add_string_array(self, key: str, vals: List[str]) -> None:
         self.metadata.append((key, GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, [str(v) for v in vals])))
 
+    def add_float32_array(self, key: str, vals: List[float]) -> None:
+        self.metadata.append((key, GGUF_TYPE_ARRAY, (GGUF_TYPE_FLOAT32, [float(v) for v in vals])))
+
     def add_tensor(
         self,
         name: str,
         shape_pt: Tuple[int, ...],
         ggml_type: int,
-        raw_bytes: bytes,
+        raw_bytes: Union[bytes, Callable[[], bytes]],
+        nbytes: Optional[int] = None,
     ) -> None:
+        """Queue a tensor. Pass a callable plus `nbytes` to serialize it lazily during write()."""
+        if callable(raw_bytes):
+            if nbytes is None:
+                raise ValueError(f"Lazy tensor {name} needs an explicit nbytes.")
+        else:
+            nbytes = len(raw_bytes)
         dims_ggml = tuple(int(d) for d in reversed(shape_pt))
-        self.tensors.append(_TensorRecord(name=name, dims_ggml=dims_ggml, ggml_type=int(ggml_type), data=raw_bytes))
+        self.tensors.append(
+            _TensorRecord(name=name, dims_ggml=dims_ggml, ggml_type=int(ggml_type), data=raw_bytes, nbytes=int(nbytes))
+        )
 
     def _encode_kv(self, key: str, vtype: int, val: Any) -> bytes:
         out = bytearray(_pack_string(key))
@@ -109,6 +123,8 @@ class GGUFWriter:
             for elem in elems:
                 if elem_type == GGUF_TYPE_STRING:
                     out.extend(_pack_string(elem))
+                elif elem_type == GGUF_TYPE_FLOAT32:
+                    out.extend(struct.pack("<f", elem))
                 else:
                     raise ValueError(f"Unsupported GGUF array element type {elem_type}")
         else:
@@ -123,9 +139,8 @@ class GGUFWriter:
         cur_off = 0
         for rec in self.tensors:
             rec.offset = cur_off
-            size = len(rec.data)
-            rem = size % self.alignment
-            cur_off += size + ((self.alignment - rem) if rem else 0)
+            rem = rec.nbytes % self.alignment
+            cur_off += rec.nbytes + ((self.alignment - rem) if rem else 0)
 
         header = bytearray()
         header.extend(GGUF_MAGIC)
@@ -143,11 +158,16 @@ class GGUFWriter:
         pad_len = (self.alignment - (len(header) % self.alignment)) % self.alignment
         header.extend(b"\x00" * pad_len)
 
+        # Stream tensor data one record at a time so peak RAM stays ~one tensor, not the whole file.
         with open(out_path, "wb") as f:
             f.write(header)
             for rec in self.tensors:
-                f.write(rec.data)
-                rem = len(rec.data) % self.alignment
+                data = rec.data() if callable(rec.data) else rec.data
+                if len(data) != rec.nbytes:
+                    raise ValueError(f"Tensor {rec.name}: expected {rec.nbytes} bytes, got {len(data)}.")
+                f.write(data)
+                del data
+                rem = rec.nbytes % self.alignment
                 if rem:
                     f.write(b"\x00" * (self.alignment - rem))
         return out_path
@@ -223,6 +243,8 @@ class GGUFReader:
             return np.frombuffer(self._raw, dtype=np.float32, count=n, offset=off).reshape(shape)
         if meta.ggml_type == GGML_TYPE_F16:
             return np.frombuffer(self._raw, dtype=np.float16, count=n, offset=off).reshape(shape)
+        if meta.ggml_type == GGML_TYPE_I32:
+            return np.frombuffer(self._raw, dtype=np.int32, count=n, offset=off).reshape(shape)
         if meta.ggml_type == GGML_TYPE_TQ1_G128:
             groups = n // 128
             flat = np.frombuffer(self._raw, dtype=np.uint8, count=groups * TQ1_G128_TOTAL_BYTES_PER_GROUP, offset=off)
@@ -275,15 +297,32 @@ def _unrotate_ternary_to_f16_bytes(layer: TernaryG128Linear) -> bytes:
     return _tensor_to_f16_bytes(w)
 
 
+def _linear_to_f16_bytes(lin: torch.nn.Module) -> bytes:
+    return _unrotate_ternary_to_f16_bytes(lin) if isinstance(lin, TernaryG128Linear) else _tensor_to_f16_bytes(lin.weight)
+
+
+def _zero_tq1_bytes(num_groups: int) -> bytes:
+    """Placeholder TQ1 blocks for a dense expert's slot: scale 0, all trits 0 (byte 121)."""
+    blocks = np.full((num_groups, TQ1_G128_TOTAL_BYTES_PER_GROUP), 121, dtype=np.uint8)
+    blocks[:, :2] = 0
+    return blocks.tobytes()
+
+
 def export_q1moe_to_gguf(
     model: torch.nn.Module,
     cfg: Q1MoEConfig,
     output_path: str | Path,
     mode: str = "q1moe_native",
 ) -> Path:
-    """Export a converted Q1MoE model into GGUF v3 (native TQ1_G128 or stock_compat FP16)."""
+    """Export a converted Q1MoE model into GGUF v3 (native TQ1_G128 or stock_compat FP16).
+
+    Layers still holding STE latent weights are repacked in place first (packed_trits would be stale).
+    """
     if mode not in {"q1moe_native", "stock_compat"}:
         raise ValueError(f"mode must be 'q1moe_native' or 'stock_compat', got {mode}")
+    for mod in model.modules():
+        if isinstance(mod, TernaryG128Linear) and mod.latent_weight is not None:
+            mod.disable_ste_mode_and_repack()
 
     writer = GGUFWriter()
     hf_cfg = getattr(model, "config", None)
@@ -313,17 +352,33 @@ def export_q1moe_to_gguf(
     writer.add_string_array("q1moe.zero_expert_types", first_moe.zero_expert_types)
     writer.add_bool("q1moe.tc_moe_enabled", first_moe.gate.tc_enabled)
     writer.add_bool("q1moe.gating_residuals", cfg.moe_pp.gating_residuals)
+    writer.add_bool("q1moe.norm_topk_prob", first_moe.gate.norm_topk_prob)
+    # Per-layer ODP thresholds tuned by Auto-Feedback (0.0 = no pruning / no MoE in that layer).
+    odp_by_layer = {m.layer_idx: m.odp_threshold for m in model.modules() if isinstance(m, Q1MoESparseBlock)}
+    writer.add_float32_array("q1moe.odp_thresholds", [odp_by_layer.get(i, 0.0) for i in range(len(layers))])
 
     # Export embeddings & lm_head
     inner = getattr(model, "model", model)
     if hasattr(inner, "embed_tokens"):
         w_emb = inner.embed_tokens.weight
-        writer.add_tensor("token_embd.weight", tuple(w_emb.shape), GGML_TYPE_F16, _tensor_to_f16_bytes(w_emb))
+        writer.add_tensor(
+            "token_embd.weight",
+            tuple(w_emb.shape),
+            GGML_TYPE_F16,
+            lambda w=w_emb: _tensor_to_f16_bytes(w),
+            nbytes=w_emb.numel() * 2,
+        )
     if hasattr(inner, "norm"):
         writer.add_tensor("output_norm.weight", tuple(inner.norm.weight.shape), GGML_TYPE_F32, _tensor_to_f32_bytes(inner.norm.weight))
     if hasattr(model, "lm_head"):
         w_out = model.lm_head.weight
-        writer.add_tensor("output.weight", tuple(w_out.shape), GGML_TYPE_F16, _tensor_to_f16_bytes(w_out))
+        writer.add_tensor(
+            "output.weight",
+            tuple(w_out.shape),
+            GGML_TYPE_F16,
+            lambda w=w_out: _tensor_to_f16_bytes(w),
+            nbytes=w_out.numel() * 2,
+        )
 
     # Export per-layer tensors
     for l_idx, layer in enumerate(layers):
@@ -333,13 +388,15 @@ def export_q1moe_to_gguf(
                 proj = getattr(attn, hf_name, None)
                 if isinstance(proj, TernaryG128Linear):
                     shape = (proj.out_features, proj.in_features)
-                    raw = _unrotate_ternary_to_f16_bytes(proj)
+                    raw = lambda p=proj: _unrotate_ternary_to_f16_bytes(p)  # noqa: E731
                 elif isinstance(proj, torch.nn.Linear):
                     shape = tuple(proj.weight.shape)
-                    raw = _tensor_to_f16_bytes(proj.weight)
+                    raw = lambda p=proj: _tensor_to_f16_bytes(p.weight)  # noqa: E731
                 else:
                     continue
-                writer.add_tensor(f"blk.{l_idx}.{gguf_name}.weight", shape, GGML_TYPE_F16, raw)
+                writer.add_tensor(
+                    f"blk.{l_idx}.{gguf_name}.weight", shape, GGML_TYPE_F16, raw, nbytes=shape[0] * shape[1] * 2
+                )
                 if proj.bias is not None:
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_name}.bias",
@@ -396,29 +453,55 @@ def export_q1moe_to_gguf(
                 )
 
             # Stacked routed experts: [E, out, in]
-            for proj_attr, gguf_exps in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
+            # Mixed precision (native): the TQ1 stack keeps every expert slot so ids stay valid;
+            # protected dense experts get zero blocks there plus FP16 weights in a side stack.
+            projs = ("gate_proj", "up_proj", "down_proj")
+            dense_ids = [
+                e for e, exp in enumerate(mlp.experts)
+                if not all(isinstance(getattr(exp, p), TernaryG128Linear) for p in projs)
+            ]
+            native_tq1 = mode == "q1moe_native" and len(dense_ids) < n_ffn
+            if native_tq1 and dense_ids:
+                writer.add_tensor(
+                    f"blk.{l_idx}.q1moe_dense_expert_ids",
+                    (len(dense_ids),),
+                    GGML_TYPE_I32,
+                    np.asarray(dense_ids, dtype=np.int32).tobytes(),
+                )
+            for proj_attr, gguf_exps in zip(projs, ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")):
                 first_lin = getattr(mlp.experts[0], proj_attr)
                 e_shape = (n_ffn, first_lin.out_features, first_lin.in_features)
-                if mode == "q1moe_native" and isinstance(first_lin, TernaryG128Linear):
-                    packed_chunks = [pack_ternary_layer_bytes(getattr(exp, proj_attr)).tobytes() for exp in mlp.experts]
+                if native_tq1:
+                    groups = next(
+                        getattr(exp, proj_attr).num_groups for e, exp in enumerate(mlp.experts) if e not in dense_ids
+                    )
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_exps}.weight",
                         e_shape,
                         GGML_TYPE_TQ1_G128,
-                        b"".join(packed_chunks),
+                        lambda m=mlp, p=proj_attr, d=frozenset(dense_ids), g=groups: b"".join(
+                            _zero_tq1_bytes(g) if e in d else pack_ternary_layer_bytes(getattr(exp, p)).tobytes()
+                            for e, exp in enumerate(m.experts)
+                        ),
+                        nbytes=n_ffn * groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
                     )
+                    if dense_ids:
+                        writer.add_tensor(
+                            f"blk.{l_idx}.q1moe_{gguf_exps}_dense.weight",
+                            (len(dense_ids),) + e_shape[1:],
+                            GGML_TYPE_F16,
+                            lambda m=mlp, p=proj_attr, d=tuple(dense_ids): b"".join(
+                                _linear_to_f16_bytes(getattr(m.experts[e], p)) for e in d
+                            ),
+                            nbytes=len(dense_ids) * e_shape[1] * e_shape[2] * 2,
+                        )
                 else:
-                    f16_chunks = [
-                        _unrotate_ternary_to_f16_bytes(getattr(exp, proj_attr))
-                        if isinstance(getattr(exp, proj_attr), TernaryG128Linear)
-                        else _tensor_to_f16_bytes(getattr(exp, proj_attr).weight)
-                        for exp in mlp.experts
-                    ]
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_exps}.weight",
                         e_shape,
                         GGML_TYPE_F16,
-                        b"".join(f16_chunks),
+                        lambda m=mlp, p=proj_attr: b"".join(_linear_to_f16_bytes(getattr(exp, p)) for exp in m.experts),
+                        nbytes=e_shape[0] * e_shape[1] * e_shape[2] * 2,
                     )
 
             # Constant experts (native mode)
@@ -441,15 +524,18 @@ def export_q1moe_to_gguf(
                             f"blk.{l_idx}.{gguf_shexp}.weight",
                             (lin.out_features, lin.in_features),
                             GGML_TYPE_TQ1_G128,
-                            pack_ternary_layer_bytes(lin).tobytes(),
+                            lambda p=lin: pack_ternary_layer_bytes(p).tobytes(),
+                            nbytes=lin.num_groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
                         )
                     else:
-                        raw = _unrotate_ternary_to_f16_bytes(lin) if isinstance(lin, TernaryG128Linear) else _tensor_to_f16_bytes(lin.weight)
                         writer.add_tensor(
                             f"blk.{l_idx}.{gguf_shexp}.weight",
                             (lin.out_features, lin.in_features),
                             GGML_TYPE_F16,
-                            raw,
+                            lambda p=lin: _unrotate_ternary_to_f16_bytes(p)
+                            if isinstance(p, TernaryG128Linear)
+                            else _tensor_to_f16_bytes(p.weight),
+                            nbytes=lin.out_features * lin.in_features * 2,
                         )
                 if mlp.shared_expert_gate is not None:
                     w_sg = mlp.shared_expert_gate.weight

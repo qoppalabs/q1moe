@@ -133,14 +133,39 @@ def pack_trits_tq1_g128(trits: torch.Tensor) -> torch.Tensor:
     return packed
 
 
+_TRIT_LUT_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _trit_lut(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """[256, 5] table mapping each packed byte to its 5 trits in {-1, 0, +1}, cached per device/dtype."""
+    key = (str(device), dtype)
+    lut = _TRIT_LUT_CACHE.get(key)
+    if lut is None:
+        with torch.inference_mode(False):  # usable later under autograd too
+            codes = torch.arange(256, dtype=torch.int32).unsqueeze(-1)
+            powers = torch.tensor([1, 3, 9, 27, 81], dtype=torch.int32)
+            lut = ((codes // powers) % 3 - 1).to(device=device, dtype=dtype)
+        _TRIT_LUT_CACHE[key] = lut
+    return lut
+
+
+def _unpack_trits_as(packed: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Unpack [N_groups, 26] bytes into [N_groups, 128] trits of `dtype` with a single table gather."""
+    if packed.device.type == "xla":
+        # Elementwise base-3 decode: lowers to plain TPU vector ops (no gather), as before the LUT.
+        powers = torch.tensor([1, 3, 9, 27, 81], device=packed.device, dtype=torch.int32)
+        u5 = (packed.to(torch.int32).unsqueeze(-1) // powers) % 3
+        return (u5.reshape(packed.shape[0], TQ1_G128_PACKED_BYTES * 5)[:, :TQ1_G128_GROUP_SIZE] - 1).to(dtype)
+    lut = _trit_lut(packed.device, dtype)
+    trits = torch.index_select(lut, 0, packed.reshape(-1).to(torch.int32))
+    return trits.reshape(packed.shape[0], TQ1_G128_PACKED_BYTES * 5)[:, :TQ1_G128_GROUP_SIZE]
+
+
 def unpack_trits_tq1_g128(packed: torch.Tensor) -> torch.Tensor:
     """Unpack uint8 [N_groups, 26] back to int8 [N_groups, 128] in {-1, 0, +1}."""
     if packed.ndim != 2 or packed.shape[1] != TQ1_G128_PACKED_BYTES:
         raise ValueError(f"Expected shape [N_groups, 26], got {tuple(packed.shape)}")
-    powers = torch.tensor([1, 3, 9, 27, 81], device=packed.device, dtype=torch.int32)
-    u5 = (packed.to(torch.int32).unsqueeze(-1) // powers) % 3
-    trits = u5.reshape(packed.shape[0], TQ1_G128_PACKED_BYTES * 5)[:, :TQ1_G128_GROUP_SIZE] - 1
-    return trits.to(torch.int8)
+    return _unpack_trits_as(packed, torch.int8).contiguous()
 
 
 class TernaryG128Linear(nn.Module):
@@ -354,39 +379,40 @@ class TernaryG128Linear(nn.Module):
         self.ste_mode = True
 
     def disable_ste_mode_and_repack(self) -> None:
-        """Re-quantize latent rotated weights into packed TQ1_G128 and free latent FP32 tensor."""
+        """Pack the trained latent weights with the learned scales and free the latent FP32 tensor."""
         if self.latent_weight is not None:
             with torch.no_grad():
-                trits, scales_fp16 = quantize_ternary_g128(
-                    self.latent_weight.detach(),
-                    group_size=self.group_size,
-                    grid_steps=9,
-                    alt_iters=3,
-                )
-                self.packed_trits.copy_(pack_trits_tq1_g128(trits))
-                self.scales.copy_(scales_fp16.float())
+                # Same rounding and scales as the STE forward, so the packed layer equals the trained one.
+                trits = self._ste_trits(self._latent_groups(self.latent_weight.detach()))
+                self.packed_trits.copy_(pack_trits_tq1_g128(trits.to(torch.int8)))
             self.latent_weight = None
         self.ste_mode = False
 
     def dequantize_weight_rot(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """Unpack trits and multiply by group scales in the rotated basis."""
-        trits = unpack_trits_tq1_g128(self.packed_trits).to(dtype)
+        trits = _unpack_trits_as(self.packed_trits, dtype)
         w_groups = trits * self.scales.to(dtype)
         w = w_groups.reshape(self.out_features, self.padded_in_features)
         if self.padded_in_features > self.in_features:
             w = w[:, : self.in_features]
         return w
 
-    def _ste_quantize_weight_rot(self, w_rot: torch.Tensor) -> torch.Tensor:
+    def _latent_groups(self, w_rot: torch.Tensor) -> torch.Tensor:
         pad = self.padded_in_features - self.in_features
         w_pad = F.pad(w_rot, (0, pad)) if pad > 0 else w_rot
-        w_groups = w_pad.reshape(self.num_groups, self.group_size)
-        safe_scale = torch.where(self.scales.abs() > 1e-8, self.scales, torch.ones_like(self.scales))
-        trits = torch.clamp(torch.round(w_groups / safe_scale), -1.0, 1.0)
-        w_q = (trits * self.scales).reshape(self.out_features, self.padded_in_features)
-        if pad > 0:
-            w_q = w_q[:, : self.in_features]
-        return w_rot + (w_q - w_rot).detach()
+        return w_pad.reshape(self.num_groups, self.group_size)
+
+    def _ste_trits(self, w_groups: torch.Tensor) -> torch.Tensor:
+        scales = self.scales.detach()
+        safe_scale = torch.where(scales.abs() > 1e-8, scales, torch.ones_like(scales))
+        return torch.clamp(torch.round(w_groups.detach() / safe_scale), -1.0, 1.0)
+
+    def _ste_quantize_weight_rot(self, w_rot: torch.Tensor) -> torch.Tensor:
+        w_groups = self._latent_groups(w_rot)
+        # Value = trits * scales. Gradients: straight-through to the latent weights, trits to the scales.
+        w_q = self._ste_trits(w_groups) * self.scales + (w_groups - w_groups.detach())
+        w_q = w_q.reshape(self.out_features, self.padded_in_features)
+        return w_q[:, : self.in_features] if self.padded_in_features > self.in_features else w_q
 
     def memory_bytes(self) -> int:
         """Exact packed storage footprint in bytes (packed trits + FP16 scales + optional bias)."""

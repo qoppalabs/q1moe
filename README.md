@@ -34,8 +34,27 @@ q1moe chat  --gguf model.gguf                                                   
 q1moe serve --gguf model.gguf --port 8000                                       # OpenAI-compatible API
 ```
 
-Needs ~6 GiB RAM/VRAM (`--device cuda` if you have a GPU, CPU is slow). Only the tokenizer and `config.json`
-of the base model are downloaded from Hugging Face; use `--hf-model <dir>` for offline use.
+Needs ~6 GiB RAM/VRAM (`--device cuda` if you have a GPU, CPU is slow). Only the tokenizer, `config.json`
+and `generation_config.json` of the base model are downloaded from Hugging Face; use `--hf-model <dir>` for
+offline use. Replies stop at the chat end-of-turn token and use the base model's repetition penalty; pass
+`--repetition-penalty 1.1` if a heavily compressed model starts looping.
+
+## Diagnose looping or bad replies
+
+```bash
+q1moe diagnose --hf-model Qwen/Qwen1.5-MoE-A2.7B-Chat \
+  --checkpoint checkpoints/qwen15_run/tuned --gguf checkpoints/qwen15.gguf --device cuda
+```
+
+Runs the same prompts with the same greedy decoding through the base HF model, the converted checkpoint, the
+GGUF Python loader and the C++ MoE kernel (CPU), one at a time. It logs eos ids, repetition penalty, generated
+ids, stop reason and loop metrics, and scores each backend on the base model's own replies: a large KL between
+neighbours pins the step (hf→converted quantization, converted→gguf export, gguf→cpp runtime). If the base
+model already loops, it is a decoding/teacher issue, not compression. A speed table reports batch-1 greedy
+tok/s per backend (warm-up excluded); compare `--backends hf,gguf` on the same GPU. Pick backends with `--backends`
+(e.g. `converted,gguf,cpp` when the base model does not fit). Auto-Feedback runs the same loop metrics on
+held-out prompts every cycle (`--gen-eval-tokens`); cycles that loop (4-gram repeat above 10%, repeated span
+over 16 tokens) or regress from the first clean cycle fail the SLA and are not exported.
 
 ## Quickstart (GPU / TPU / NixOS)
 
@@ -49,6 +68,10 @@ python3 -m q1moe.cli run-all \
 
 # Explicit Colab TPU execution
 python3 -m q1moe.cli run-all --device tpu --out checkpoints/qwen15_tpu --gguf checkpoints/qwen15-tpu.gguf
+
+# Distill on your own chats too (one {"messages": [{"role": ..., "content": ...}]} per line).
+# The 32 built-in chats are only ~2.2k tokens; more data is the main lever for output quality.
+python3 -m q1moe.cli run-all --calib-jsonl my_chats.jsonl --out checkpoints/qwen15_run --device auto
 ```
 
 ```bash

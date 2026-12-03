@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+import json
+import warnings
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -138,26 +141,69 @@ DEFAULT_CALIB_CONVERSATIONS: List[List[Dict[str, str]]] = [
 ]
 
 
+# Held-out prompts for Auto-Feedback generation checks: not in the calibration set above.
+HELDOUT_EVAL_PROMPTS: List[str] = [
+    "List five countries in South America with their capitals.",
+    "Write a haiku about autumn rain.",
+    "Explain what a hash table is to a beginner in two sentences.",
+    "Give two advantages and two disadvantages of remote work.",
+    "Describe the water cycle in three short steps.",
+    "Translate 'Good morning, how are you?' into Spanish and French.",
+]
+
+
+def load_chat_jsonl(path: str | Path) -> List[List[Dict[str, str]]]:
+    """Read conversations from JSONL: one `{"messages": [{"role": ..., "content": ...}, ...]}` per line."""
+    convs: List[List[Dict[str, str]]] = []
+    for line_no, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        msgs = row.get("messages") if isinstance(row, dict) else row
+        if not isinstance(msgs, list) or not msgs or not all(
+            isinstance(m, dict) and isinstance(m.get("role"), str) and isinstance(m.get("content"), str) for m in msgs
+        ):
+            raise ValueError(f'{path}:{line_no}: expected {{"messages": [{{"role": str, "content": str}}, ...]}}')
+        if msgs[-1]["role"] != "assistant":
+            # Distillation learns from the teacher's logits on the reply; without one there is nothing to match.
+            raise ValueError(f"{path}:{line_no}: conversation must end with an assistant message")
+        convs.append([{"role": m["role"], "content": m["content"]} for m in msgs])
+    return convs
+
+
 def build_chatml_calibration_batches(
     model_id: str,
     batch_size: int = 2,
     seq_len: int = 128,
     max_samples: Optional[int] = None,
+    extra_conversations: Optional[List[List[Dict[str, str]]]] = None,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
-    """Format and tokenize diverse conversations using the model's ChatML template."""
+    """Format and tokenize the built-in set plus any extra conversations with the model's chat template."""
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    convs = DEFAULT_CALIB_CONVERSATIONS[:max_samples] if max_samples is not None else DEFAULT_CALIB_CONVERSATIONS
+    extra = list(extra_conversations or [])
+    convs = DEFAULT_CALIB_CONVERSATIONS + extra
+    if max_samples is not None:
+        # User-supplied conversations first; the built-in set only fills what is left.
+        convs = (extra + DEFAULT_CALIB_CONVERSATIONS)[:max_samples]
     texts: List[str] = []
     for conv in convs:
         if getattr(tokenizer, "chat_template", None):
             texts.append(tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=False))
         else:
             texts.append("\n".join(f"{m['role'].capitalize()}: {m['content']}" for m in conv))
+
+    n_long = sum(len(x) > seq_len for x in tokenizer(texts)["input_ids"])
+    if n_long:
+        warnings.warn(
+            f"{n_long}/{len(texts)} calibration conversations exceed seq_len={seq_len} tokens and are cut from "
+            "the end (assistant reply first); raise retro_train.seq_len to keep them whole.",
+            stacklevel=2,
+        )
 
     encoded = tokenizer(
         texts,

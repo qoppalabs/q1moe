@@ -6,13 +6,13 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
 
 from q1moe.config import Q1MoEConfig
-from q1moe.device import mark_step_if_xla
+from q1moe.device import is_xla_device, mark_step_if_xla
 from q1moe.losses.moe_losses import compute_sparse_kd_loss, perplexity_from_nll, shifted_ce_sum
 from q1moe.models.tc_router import HeteroTernaryRouter, Q1MoESparseBlock
 from q1moe.models.zero_experts import ConstantExpert
@@ -25,6 +25,9 @@ from q1moe.pipelines.training_checkpoint import (
     restore_rng_state,
     restore_training_model,
 )
+
+# Best-state snapshot key prefix for per-block ODP thresholds (plain attributes, not state_dict entries).
+_ODP_KEY_PREFIX = "__odp_threshold__."
 
 
 @dataclass
@@ -42,6 +45,92 @@ class CycleEvaluation:
     tokens_per_sec: float
     mean_target_skip: float
     sla_passed: bool
+    # Held-out greedy generation (None when disabled); see repetition_metrics. gen_sla_passed compares
+    # them with the loop caps and the first clean cycle (generation_gate) and is part of sla_passed.
+    gen_distinct_1: Optional[float] = None
+    gen_distinct_2: Optional[float] = None
+    gen_repeat_4gram: Optional[float] = None
+    gen_max_token_run: Optional[float] = None
+    gen_max_repeat_span: Optional[float] = None
+    gen_eos_rate: Optional[float] = None
+    gen_mean_len: Optional[float] = None
+    gen_sla_passed: Optional[bool] = None
+
+
+_MAX_LOOP_PERIOD = 32
+
+
+def _max_repeat_span(seq: Sequence[int], max_period: int = _MAX_LOOP_PERIOD) -> int:
+    """Longest stretch made of a pattern (period <= max_period) occurring at least twice back to back."""
+    best = 0
+    for p in range(1, min(max_period, len(seq) // 2) + 1):
+        cur = 0
+        for i in range(p, len(seq)):
+            cur = cur + 1 if seq[i] == seq[i - p] else 0
+            if cur >= p:
+                best = max(best, cur + p)
+    return best
+
+
+def repetition_metrics(seqs: List[List[int]], eos_ids: Sequence[int]) -> Dict[str, float]:
+    """Loop telemetry over generated continuations (prompt removed), each cut at its first EOS.
+
+    distinct_n: unique/total n-grams (low = looping); repeat_4gram: 1 - distinct_4;
+    max_token_run: longest run of one token; max_repeat_span: longest back-to-back repeated pattern
+    (period <= 32 tokens, e.g. a looping sentence); eos_rate: share of replies that stopped by themselves.
+    """
+    eos = set(eos_ids)
+    distinct1, distinct2, repeat, lengths = [], [], [], []
+    max_run = max_span = ended = 0
+    for seq in seqs:
+        cut = next((i for i, tok in enumerate(seq) if tok in eos), None)
+        if cut is not None:
+            ended += 1
+            seq = seq[:cut]
+        lengths.append(len(seq))
+        if seq:
+            distinct1.append(len(set(seq)) / len(seq))
+        bigrams = list(zip(seq, seq[1:]))
+        if bigrams:
+            distinct2.append(len(set(bigrams)) / len(bigrams))
+        fourgrams = [tuple(seq[i : i + 4]) for i in range(len(seq) - 3)]
+        if fourgrams:
+            repeat.append(1.0 - len(set(fourgrams)) / len(fourgrams))
+        run = 0
+        for i, tok in enumerate(seq):
+            run = run + 1 if i and tok == seq[i - 1] else 1
+            max_run = max(max_run, run)
+        max_span = max(max_span, _max_repeat_span(seq))
+    n = max(len(seqs), 1)
+    return {
+        "gen_distinct_1": sum(distinct1) / max(len(distinct1), 1),
+        "gen_distinct_2": sum(distinct2) / max(len(distinct2), 1),
+        "gen_repeat_4gram": sum(repeat) / max(len(repeat), 1),
+        "gen_max_token_run": float(max_run),
+        "gen_max_repeat_span": float(max_span),
+        "gen_eos_rate": ended / n,
+        "gen_mean_len": sum(lengths) / n,
+    }
+
+
+def generation_gate(metrics: Dict[str, float], reference: Optional["CycleEvaluation"], af_cfg: Any) -> bool:
+    """Absolute loop caps, plus no regression beyond the slack vs the reference (first cycle that met the caps).
+
+    Cycle 0 is the untrained conversion and can be fully degenerate, so it is not a usable baseline by itself.
+    """
+    within_caps = (
+        metrics["gen_repeat_4gram"] <= af_cfg.gen_max_repeat_4gram
+        and metrics["gen_max_repeat_span"] <= af_cfg.gen_max_repeat_span
+    )
+    if not within_caps or reference is None or reference.gen_repeat_4gram is None:
+        return within_caps
+    checks = [
+        metrics["gen_repeat_4gram"] <= reference.gen_repeat_4gram + af_cfg.gen_max_rep4_increase,
+        metrics["gen_eos_rate"] >= (reference.gen_eos_rate or 0.0) - af_cfg.gen_max_eos_rate_drop,
+    ]
+    if reference.gen_max_repeat_span is not None:
+        checks.append(metrics["gen_max_repeat_span"] <= reference.gen_max_repeat_span + af_cfg.gen_max_span_increase)
+    return all(checks)
 
 
 @dataclass
@@ -77,9 +166,49 @@ class AutoFeedbackReport:
 class AutoFeedbackPipeline:
     """Iteratively evaluates, diagnoses, adapts policies, and retro-trains until Pareto SLAs hold."""
 
-    def __init__(self, model: nn.Module, cfg: Q1MoEConfig) -> None:
+    def __init__(self, model: nn.Module, cfg: Q1MoEConfig, tokenizer: Any = None) -> None:
         self.model = model
         self.cfg = cfg
+        self.tokenizer = tokenizer  # enables the held-out generation check (auto_feedback.gen_eval_max_new_tokens)
+
+    def _generation_eval(self, device: torch.device) -> Dict[str, float]:
+        """Greedy replies to held-out prompts, scored for loops. Skipped on XLA (per-token recompiles)."""
+        max_new = self.cfg.auto_feedback.gen_eval_max_new_tokens
+        tok = self.tokenizer
+        if max_new <= 0 or tok is None or is_xla_device(device):
+            return {}
+        from q1moe.calib_data import HELDOUT_EVAL_PROMPTS
+
+        prompts = [
+            tok.apply_chat_template([{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True)
+            if getattr(tok, "chat_template", None)
+            else f"User: {p}\nAssistant:"
+            for p in HELDOUT_EVAL_PROMPTS
+        ]
+        gen_cfg = getattr(self.model, "generation_config", None)
+        eos = getattr(gen_cfg, "eos_token_id", None)
+        eos_ids = list(eos) if isinstance(eos, (list, tuple)) else ([eos] if eos is not None else [])
+        if tok.eos_token_id is not None and tok.eos_token_id not in eos_ids:
+            eos_ids.append(tok.eos_token_id)
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
+        side, tok.padding_side = tok.padding_side, "left"
+        try:
+            enc = tok(prompts, return_tensors="pt", padding=True).to(device)
+        finally:
+            tok.padding_side = side
+        with torch.no_grad():
+            out = self.model.generate(
+                **enc,
+                max_new_tokens=max_new,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                eos_token_id=eos_ids or None,
+                pad_token_id=tok.pad_token_id,
+            )
+        return repetition_metrics(out[:, enc["input_ids"].shape[1] :].tolist(), eos_ids)
 
     def _moe_blocks(self) -> List[Q1MoESparseBlock]:
         return sorted(
@@ -105,18 +234,21 @@ class AutoFeedbackPipeline:
         cycle: int,
         action_taken: str,
         mean_target_skip: float,
+        reference: Optional[CycleEvaluation] = None,
     ) -> CycleEvaluation:
+        """reference: first earlier cycle whose generation met the loop caps (None = caps only)."""
         was_training = self.model.training
         self.model.eval()
         device = next(self.model.parameters()).device
 
         total_nll = 0.0
         total_tokens = 0
-        kl_sum = 0.0
-        kl_batches = 0
+        kl_sum = 0.0  # token-weighted, so the result does not depend on how the cache is batched
+        kl_tokens = 0
         zero_ratios: List[float] = []
         eff_k_list: List[float] = []
         entropy_list: List[float] = []
+        stat_tokens = 0
         measured_tokens = 0
 
         t0 = time.perf_counter()
@@ -142,39 +274,45 @@ class AutoFeedbackPipeline:
                 )
                 mark_step_if_xla(device)
 
-                measured_tokens += int(batch_toks_t.item())
+                batch_toks = int(batch_toks_t.item())
+                measured_tokens += batch_toks
                 if loss_t is not None and shift_toks_t is not None:
                     total_nll += float(loss_t.item())
                     total_tokens += int(shift_toks_t.item())
-                kl_sum += float(kl_t.item())
-                kl_batches += 1
+                kl_sum += float(kl_t.item()) * batch_toks  # kl_t is the mean over this batch's real tokens
+                kl_tokens += batch_toks
 
                 tracker = getattr(self.model, "q1moe_tracker", None)
                 if tracker is not None:
                     summary = tracker.summary()
                     if summary:
-                        zero_ratios.append(float(summary["mean_zero_ratio"]))
-                        eff_k_list.append(float(summary["mean_effective_active_experts"]))
-                        entropy_list.append(float(summary["mean_entropy_ratio"]))
+                        # Router stats are per-token means over this batch: weight them like KL.
+                        zero_ratios.append(float(summary["mean_zero_ratio"]) * batch_toks)
+                        eff_k_list.append(float(summary["mean_effective_active_experts"]) * batch_toks)
+                        entropy_list.append(float(summary["mean_entropy_ratio"]) * batch_toks)
+                        stat_tokens += batch_toks
 
         elapsed = max(time.perf_counter() - t0, 1e-6)
+        gen_metrics = self._generation_eval(device)
         if was_training:
             self.model.train()
 
         val_ppl = perplexity_from_nll(total_nll, total_tokens)
         base_ppl = max(cache.baseline_ppl, 1e-8)
         ppl_delta_pct = ((val_ppl - base_ppl) / base_ppl) * 100.0
-        mean_kl = kl_sum / max(kl_batches, 1)
-        mean_zero = sum(zero_ratios) / max(len(zero_ratios), 1)
-        mean_eff_k = sum(eff_k_list) / max(len(eff_k_list), 1)
-        mean_ent = sum(entropy_list) / max(len(entropy_list), 1)
+        mean_kl = kl_sum / max(kl_tokens, 1)
+        mean_zero = sum(zero_ratios) / max(stat_tokens, 1)
+        mean_eff_k = sum(eff_k_list) / max(stat_tokens, 1)
+        mean_ent = sum(entropy_list) / max(stat_tokens, 1)
         tok_per_sec = measured_tokens / elapsed
 
         af_cfg = self.cfg.auto_feedback
+        gen_ok = generation_gate(gen_metrics, reference, af_cfg) if gen_metrics else None
         sla_ok = (
             ppl_delta_pct <= af_cfg.max_ppl_delta_pct
             and mean_kl <= af_cfg.max_kl_div
             and mean_zero >= af_cfg.min_skip_ratio
+            and gen_ok is not False
         )
         return CycleEvaluation(
             cycle=cycle,
@@ -188,21 +326,46 @@ class AutoFeedbackPipeline:
             tokens_per_sec=tok_per_sec,
             mean_target_skip=mean_target_skip,
             sla_passed=sla_ok,
+            gen_sla_passed=gen_ok,
+            **gen_metrics,
         )
 
     def _snapshot_mutable_state(self) -> Dict[str, torch.Tensor]:
-        """Snapshot only retro-trained parameters (routers, gating residuals, constant experts, scales)."""
+        """Snapshot everything a cycle can change: trained params, repacked trits, ODP thresholds."""
         snap: Dict[str, torch.Tensor] = {}
+        # Full STE repacks trits after every cycle; other modes never touch them (~2.5 GB to copy).
+        trits_change = self.cfg.retro_train.mode == "full_ste"
         for mod_name, mod in self.model.named_modules():
             prefix = f"{mod_name}." if mod_name else ""
             if isinstance(mod, (HeteroTernaryRouter, ConstantExpert)):
-                for p_name, p in mod.named_parameters(recurse=False):
+                # Recurse: gate_res_proj and ConstantExpert.proj are trained submodules too.
+                for p_name, p in mod.named_parameters():
                     snap[f"{prefix}{p_name}"] = p.detach().cpu().clone()
             elif isinstance(mod, TernaryG128Linear):
                 snap[f"{prefix}scales"] = mod.scales.detach().cpu().clone()
                 if mod.bias is not None:
                     snap[f"{prefix}bias"] = mod.bias.detach().cpu().clone()
+                if trits_change:
+                    snap[f"{prefix}packed_trits"] = mod.packed_trits.detach().cpu().clone()
+            elif isinstance(mod, Q1MoESparseBlock):
+                snap[f"{_ODP_KEY_PREFIX}{mod_name}"] = torch.tensor(mod.odp_threshold, dtype=torch.float64)
         return snap
+
+    def _restore_mutable_state(self, snap: Dict[str, torch.Tensor]) -> None:
+        self.model.load_state_dict({k: v for k, v in snap.items() if not k.startswith(_ODP_KEY_PREFIX)}, strict=False)
+        for mod_name, mod in self.model.named_modules():
+            key = f"{_ODP_KEY_PREFIX}{mod_name}"
+            if isinstance(mod, Q1MoESparseBlock) and key in snap:
+                mod.odp_threshold = float(snap[key])
+
+    def _accuracy_ok(self, ev: CycleEvaluation) -> bool:
+        """The SLA minus its skip floor: PPL, KL and the generation gate."""
+        af_cfg = self.cfg.auto_feedback
+        return (
+            ev.ppl_delta_pct <= af_cfg.max_ppl_delta_pct
+            and ev.mean_kl_div <= af_cfg.max_kl_div
+            and ev.gen_sla_passed is not False
+        )
 
     def _is_better(self, ev: CycleEvaluation, best: CycleEvaluation) -> bool:
         kl_limit = max(best.mean_kl_div * 1.15, self.cfg.auto_feedback.max_kl_div)
@@ -211,7 +374,14 @@ class AutoFeedbackPipeline:
                 ev.mean_zero_ratio >= best.mean_zero_ratio - 1e-4
                 and ev.val_ppl <= best.val_ppl * 1.02
             ) or ev.mean_zero_ratio > best.mean_zero_ratio + 0.03
-        return not best.sla_passed and ev.mean_kl_div < best.mean_kl_div
+        if best.sla_passed:
+            return False
+        # Neither meets the full SLA (often only the skip floor): a cycle within the accuracy limits beats one
+        # outside them, else lower KL. Plain lowest-KL once picked PPL +48% over +14% on Qwen1.5-MoE.
+        ev_ok, best_ok = self._accuracy_ok(ev), self._accuracy_ok(best)
+        if ev_ok != best_ok:
+            return ev_ok
+        return ev.mean_kl_div < best.mean_kl_div
 
     def run(
         self,
@@ -262,6 +432,7 @@ class AutoFeedbackPipeline:
                 accuracy_violated = (
                     prev.ppl_delta_pct > af_cfg.max_ppl_delta_pct
                     or prev.mean_kl_div > af_cfg.max_kl_div
+                    or prev.gen_sla_passed is False  # looping or regressed generation: pull back toward the teacher
                 )
                 speed_headroom = (
                     prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
@@ -295,13 +466,23 @@ class AutoFeedbackPipeline:
                 cycle=c_idx,
                 action_taken=action,
                 mean_target_skip=sum(per_layer_targets) / max(len(per_layer_targets), 1),
+                reference=next((c for c in cycles if c.gen_sla_passed), None),
             )
             cycles.append(ev)
             if verbose:
                 print(
                     f"[q1moe] [Auto-Feedback Cycle {ev.cycle}] action={ev.action_taken} | "
                     f"PPL={ev.val_ppl:.3f} ({ev.ppl_delta_pct:+.2f}%) | KL={ev.mean_kl_div:.4f} | "
-                    f"skip={ev.mean_zero_ratio * 100:.1f}% (k_eff={ev.effective_active_experts:.2f})",
+                    f"skip={ev.mean_zero_ratio * 100:.1f}% (k_eff={ev.effective_active_experts:.2f})"
+                    + (
+                        f" | held-out gen [{'ok' if ev.gen_sla_passed else 'FAIL'}]: "
+                        f"rep4={(ev.gen_repeat_4gram or 0) * 100:.1f}% d1={ev.gen_distinct_1 or 0:.2f} "
+                        f"d2={ev.gen_distinct_2 or 0:.2f} run={ev.gen_max_token_run or 0:.0f} "
+                        f"span={ev.gen_max_repeat_span or 0:.0f} eos={(ev.gen_eos_rate or 0) * 100:.0f}% "
+                        f"len={ev.gen_mean_len or 0:.0f}"
+                        if ev.gen_repeat_4gram is not None
+                        else ""
+                    ),
                     flush=True,
                 )
 
@@ -327,7 +508,7 @@ class AutoFeedbackPipeline:
                 )
 
         assert best_eval is not None
-        self.model.load_state_dict(best_state, strict=False)
+        self._restore_mutable_state(best_state)
 
         return AutoFeedbackReport(
             baseline_ppl=cache.baseline_ppl,

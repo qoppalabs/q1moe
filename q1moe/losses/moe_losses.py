@@ -30,10 +30,16 @@ def compute_tc_moe_load_balance_loss(
         total_choices = probs.shape[-1]
         num_tokens, top_k = topk_idx.shape
 
-        # One-hot assignment fraction per expert choice
+        # One-hot assignment fraction per expert choice, over real (non-padding) tokens only
         one_hot = F.one_hot(topk_idx, num_classes=total_choices).float()
-        f_i = one_hot.sum(dim=1).mean(dim=0) / float(max(top_k, 1))
-        p_i = probs.mean(dim=0)
+        if r_out.token_mask is None:
+            f_i = one_hot.sum(dim=1).mean(dim=0) / float(max(top_k, 1))
+            p_i = probs.mean(dim=0)
+        else:
+            w = r_out.token_mask.to(probs.dtype).unsqueeze(-1)
+            n_real = w.sum().clamp_min(1.0)
+            f_i = (one_hot.sum(dim=1) * w).sum(dim=0) / n_real / float(max(top_k, 1))
+            p_i = (probs * w).sum(dim=0) / n_real
 
         # Balance FFN branches strongly; apply damped factor on zero-computation experts
         weights = torch.ones((total_choices,), device=probs.device, dtype=probs.dtype)
@@ -83,7 +89,8 @@ def shifted_ce_sum(
         attention_mask = torch.ones_like(input_ids, dtype=torch.long)
     if input_ids.shape[1] <= 1:
         return logits.float().sum() * 0.0, attention_mask.new_zeros(())
-    shift_mask = attention_mask[:, 1:].bool()
+    # Score a target only if the position predicting it is also real (left padding: PAD -> first token).
+    shift_mask = attention_mask[:, 1:].bool() & attention_mask[:, :-1].bool()
     shift_labels = torch.where(
         shift_mask,
         input_ids[:, 1:].long().to(logits.device),

@@ -12,8 +12,10 @@ import torch.nn as nn
 from q1moe.config import Q1MoEConfig
 from q1moe.export.gguf_writer import GGML_TYPE_TQ1_G128, GGUFReader
 from q1moe.models.converter import (
+    attach_generation_config,
     build_empty_moe_layer_shell,
     install_runtime_tracker,
+    match_saved_dense_projections,
     materialize_meta_buffers,
 )
 from q1moe.models.inspector import find_decoder_layers, inspect_moe_model
@@ -53,8 +55,15 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
     cfg.moe_pp.num_constant_experts = types.count("constant")
     cfg.moe_pp.gating_residuals = bool(md.get("q1moe.gating_residuals", True))
     cfg.tc_moe.enabled = bool(md.get("q1moe.tc_moe_enabled", True))
-    shexp = reader.tensors.get("blk.0.ffn_gate_shexp.weight")
-    cfg.ternary.quantize_shared_experts = bool(shexp is not None and shexp.ggml_type == GGML_TYPE_TQ1_G128)
+    # Any layer, not just blk.0 (it may be dense); dense layers are swapped back by match_saved_dense_projections.
+    cfg.ternary.quantize_shared_experts = any(
+        meta.ggml_type == GGML_TYPE_TQ1_G128
+        for name, meta in reader.tensors.items()
+        if name.endswith(".ffn_gate_shexp.weight")
+    )
+    odp = md.get("q1moe.odp_thresholds")
+    if odp:
+        cfg.mc_moe.layer_odp_thresholds = {str(i): float(v) for i, v in enumerate(odp)}
     return cfg
 
 
@@ -97,8 +106,12 @@ def load_q1moe_gguf(
 
         specs = inspect_moe_model(model)
         moe_blocks = []
+        # Older GGUFs lack this key and fall back to what the HF config implies.
+        norm_topk = reader.metadata.get("q1moe.norm_topk_prob")
         for spec in specs:
             block = build_empty_moe_layer_shell(spec, cfg)
+            if norm_topk is not None:
+                block.gate.norm_topk_prob = bool(norm_topk)
             moe_blocks.append(block)
             setattr(spec.layer_module, spec.moe_attr_name, block)
 
@@ -132,10 +145,23 @@ def load_q1moe_gguf(
                 sd[f"{mp}.gate.gate_res_beta"] = _f(reader.read_tensor(f"{bp}.q1moe_gate_res.beta"), torch.float32)
 
             n_exp = int(reader.tensor_shape(f"{bp}.ffn_gate_exps.weight")[0])
+            # Protected (dense) experts of a mixed-precision layer: FP16 side stacks, zero slots in the TQ1 stack.
+            ids_name = f"{bp}.q1moe_dense_expert_ids"
+            dense_ids = [int(i) for i in reader.read_tensor(ids_name)] if ids_name in t else []
             for proj, g_n in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
-                blocks = reader.read_tensor(f"{bp}.{g_n}.weight").reshape(n_exp, -1, TQ1_G128_TOTAL_BYTES_PER_GROUP)
-                for e in range(n_exp):
-                    _tq1_into(sd, f"{mp}.experts.{e}.{proj}", blocks[e])
+                stack = reader.read_tensor(f"{bp}.{g_n}.weight")
+                if t[f"{bp}.{g_n}.weight"].ggml_type == GGML_TYPE_TQ1_G128:
+                    blocks = stack.reshape(n_exp, -1, TQ1_G128_TOTAL_BYTES_PER_GROUP)
+                    for e in range(n_exp):
+                        if e not in dense_ids:
+                            _tq1_into(sd, f"{mp}.experts.{e}.{proj}", blocks[e])
+                    if dense_ids:
+                        dense = reader.read_tensor(f"{bp}.q1moe_{g_n}_dense.weight")
+                        for k, e in enumerate(dense_ids):
+                            sd[f"{mp}.experts.{e}.{proj}.weight"] = _f(dense[k], dtype)
+                else:  # whole-layer F16 stack (stock_compat-style or older mixed-precision exports)
+                    for e in range(n_exp):
+                        sd[f"{mp}.experts.{e}.{proj}.weight"] = _f(stack[e], dtype)
 
             if f"{bp}.q1moe_const_proj.weight" in t:
                 cw = reader.read_tensor(f"{bp}.q1moe_const_proj.weight")
@@ -160,6 +186,7 @@ def load_q1moe_gguf(
                     reader.read_tensor(f"{bp}.ffn_gate_inp_shexp.weight"), torch.float32
                 )
 
+        match_saved_dense_projections(model, sd.keys())
         res = model.load_state_dict(sd, strict=False, assign=True)
         del sd
         # Signs / constant-expert defaults are regenerated deterministically (seed + layer tag).
@@ -175,6 +202,7 @@ def load_q1moe_gguf(
             raise RuntimeError(f"Parameters left uninitialised after GGUF load: {leftover[:8]}")
 
         install_runtime_tracker(model, moe_blocks)
+        attach_generation_config(model, hf_config if isinstance(hf_config, (str, Path)) else None, cfg.base_model_id)
         model.eval()
         return model.to(target_dev), cfg
     finally:
