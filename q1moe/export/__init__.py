@@ -26,8 +26,9 @@ _GGUF_EXPORTS = {
 }
 
 _TRITON_EXPORTS = {"install_triton_moe_runtime", "triton_available"}
+_GRAPH_EXPORTS = {"GraphDecoder", "install_cuda_graph_generate"}
 
-__all__ = sorted(_CTYPES_EXPORTS | _GGUF_EXPORTS | _TRITON_EXPORTS)
+__all__ = sorted(_CTYPES_EXPORTS | _GGUF_EXPORTS | _TRITON_EXPORTS | _GRAPH_EXPORTS)
 
 
 def __getattr__(name: str) -> Any:
@@ -39,6 +40,10 @@ def __getattr__(name: str) -> Any:
         from q1moe.export import gguf_writer
 
         return getattr(gguf_writer, name)
+    if name in _GRAPH_EXPORTS:
+        from q1moe.export import graph_decode
+
+        return getattr(graph_decode, name)
     if name in _TRITON_EXPORTS:
         from q1moe.export import triton_runtime
 
