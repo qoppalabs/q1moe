@@ -143,13 +143,14 @@ def _hints(summary: Dict[str, Dict[str, Any]], order: List[str], chat_end: Optio
     for name in order:
         m, cmp = summary[name]["metrics"], summary[name].get("vs_previous")
         if prev is not None and cmp is not None:
-            stage = {
-                "converted": "quantization/conversion",
+            # From hf every quantized backend includes the quantization step (e.g. hf->gguf when
+            # 'converted' is skipped), so only quantized->quantized neighbours must match.
+            stage = "quantization/conversion" if prev == "hf" else {
                 "gguf": "GGUF export/loader",
                 "triton": "Triton fused kernel",
                 "cpp": "C++ runtime",
             }.get(name, "this stage")
-            exact = name in {"gguf", "triton", "cpp"}  # should match the previous backend up to F16/F32 rounding
+            exact = prev != "hf" and name in {"gguf", "triton", "cpp"}  # match up to F16/F32 rounding
             # KL is the signal; top-1 flips at near-ties are rounding noise on short replies.
             if exact and (cmp["kl_mean"] > 1e-2 or cmp["top1_agree"] < 0.95):
                 hints.append(
