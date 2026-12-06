@@ -25,11 +25,17 @@ from q1moe.quant.ternary_g128 import TernaryG128Linear
 
 _PROJS = ("gate_proj", "up_proj", "down_proj")
 FUSED_MAX_TOKENS = 512  # longer prefills: the eager path's tensor-core GEMMs amortize the unpacking
+# Q8 activations + int8 dot (dp4a) for the ternary matmuls; Q1MOE_TQ1_FP32=1 keeps fp32 activations (exact
+# reference for parity checks, slower).
+INT8_ACTIVATIONS = os.environ.get("Q1MOE_TQ1_FP32") != "1"
 
 
 def triton_available(device: torch.device) -> bool:
-    """CUDA device with Triton installed, or TRITON_INTERPRET=1 (CPU interpreter, for tests)."""
+    """CUDA device Triton can compile for (compute capability 7.0+; e.g. not a P100) with Triton installed, or
+    TRITON_INTERPRET=1 (CPU interpreter, for tests). Elsewhere the eager path runs instead of failing to compile."""
     if device.type != "cuda" and os.environ.get("TRITON_INTERPRET") != "1":
+        return False
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) < (7, 0):
         return False
     try:
         import triton  # noqa: F401
@@ -68,6 +74,8 @@ class _SwiGLUStack:
     rot_mid: bool
     bs_in: int
     bs_mid: int
+    shared_in: bool = False  # one sign vector for every expert and gate/up: rotate x once per token
+    signs_in: Optional[torch.Tensor] = None  # [E, 1, hidden] contiguous gate signs (shared_in)
 
     @classmethod
     def build(cls, modules: List[nn.Module]) -> Optional[_SwiGLUStack]:
@@ -112,6 +120,7 @@ class _SwiGLUStack:
             packed_d, scales_d = stack([[d] for _, _, d in projs])
             signs_gu = torch.stack([torch.stack([g.signs, u.signs]) for g, u, _ in projs]) if g0.signs is not None else None
             signs_d = torch.stack([d.signs for _, _, d in projs]) if d0.signs is not None else None
+            shared = signs_gu is None or bool((signs_gu == signs_gu[:1, :1]).all())
         return cls(
             hidden=g0.in_features,
             inter=g0.out_features,
@@ -125,17 +134,36 @@ class _SwiGLUStack:
             rot_mid=d0.hadamard_rotation,
             bs_in=g0.block_size,
             bs_mid=d0.block_size,
+            shared_in=shared,
+            signs_in=signs_gu[:, :1].contiguous() if shared and signs_gu is not None else None,
         )
 
     def partials(self, x: torch.Tensor, eid: torch.Tensor, kslots: int) -> torch.Tensor:
         """x: [T, hidden], eid: int32 [T * kslots] -> fp32 [S, T * kslots, hidden] split-K partial sums of
-        expert eid[a] applied to x[a // kslots] (4 launches: rotate, gate+up, SwiGLU+rotate, down)."""
-        from q1moe.quant.tq1_triton import rotate_rows, swiglu_rotate, tq1_rows_partials
+        expert eid[a] applied to x[a // kslots] (4 launches: rotate+quantize, gate+up, SwiGLU+rotate+quantize,
+        down). Activations go through Q8 and an int8 dot unless Q1MOE_TQ1_FP32=1 (fp32 activations)."""
+        if not INT8_ACTIVATIONS:
+            from q1moe.quant.tq1_triton import rotate_rows, swiglu_rotate, tq1_rows_partials
 
-        xr = rotate_rows(x, eid, self.signs_gu, 2, kslots, self.rot_in, self.bs_in)
-        gu = tq1_rows_partials(xr, self.packed_gu, self.scales_gu, eid, self.inter, 2)
-        h = swiglu_rotate(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
-        return tq1_rows_partials(h, self.packed_d, self.scales_d, eid, self.hidden, 1)
+            xr = rotate_rows(x, eid, self.signs_gu, 2, kslots, self.rot_in, self.bs_in)
+            gu = tq1_rows_partials(xr, self.packed_gu, self.scales_gu, eid, self.inter, 2)
+            h = swiglu_rotate(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
+            return tq1_rows_partials(h, self.packed_d, self.scales_d, eid, self.hidden, 1)
+
+        from q1moe.quant.tq1_triton import rotate_quant_rows, swiglu_rotate_quant, tq1_rows_q8
+
+        if self.shared_in:
+            # Same rotation for every (slot, projection): one activation row per token. Any expert id selects
+            # the (identical) signs, so the first T slot ids serve as the per-row ids.
+            t = x.shape[0]
+            q_in = rotate_quant_rows(x, eid[:t], self.signs_in, 1, 1, self.rot_in, self.bs_in)
+            xdiv = 2 * kslots
+        else:
+            q_in = rotate_quant_rows(x, eid, self.signs_gu, 2, kslots, self.rot_in, self.bs_in)
+            xdiv = 1
+        gu = tq1_rows_q8(q_in, self.packed_gu, self.scales_gu, eid, self.inter, 2, xdiv)
+        q_mid = swiglu_rotate_quant(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
+        return tq1_rows_q8(q_mid, self.packed_d, self.scales_d, eid, self.hidden, 1)
 
 
 class _DenseSwiGLU:

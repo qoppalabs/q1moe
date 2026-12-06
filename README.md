@@ -42,12 +42,16 @@ offline use. Replies stop at the chat end-of-turn token and use the base model's
 On CUDA, `chat` and `serve` run each MoE layer through fused Triton kernels
 ([`q1moe/quant/tq1_triton.py`](q1moe/quant/tq1_triton.py), [`q1moe/export/fused_kernels.py`](q1moe/export/fused_kernels.py))
 in about 11 launches instead of ~85 small ops: one fp32 GEMV for router + shared-expert gate + constant-expert
-alphas, one routing kernel (softmax, top-k, ODP, TC-MoE signs, zero-computation weights), sign+Hadamard rotation,
-gate+up and down matmuls that read the packed trits directly (split over K so batch-1 decode fills the GPU,
-autotuned on first load), SwiGLU, the shared expert and one combine kernel. RMSNorm, rotary embedding (bit-identical
-to the HF function) and the q/k/v projections (one GEMM) are fused too. Routing stays on the GPU (no host
-syncs). Up to 512 tokens per call; longer prefills, training and mixed-precision layers use the eager path.
-`--no-fused` turns it off.
+alphas, one routing kernel (softmax, top-k, ODP, TC-MoE signs, zero-computation weights), sign+Hadamard rotation
+fused with Q8 activation quantization, gate+up and down matmuls that read the packed trits directly and multiply
+them with int8 `dp4a` (raw digits {0,1,2}, the bias removed with the exact integer activation sum, as PrismML's
+PTQ1_0 kernels do; split over K so batch-1 decode fills the GPU, autotuned on first load), SwiGLU, the shared
+expert and one combine kernel. When every expert shares one rotation (`ternary.sign_scope: width`) the
+activations are rotated once per token instead of once per expert slot. `Q1MOE_TQ1_FP32=1` keeps fp32
+activations (exact, slower). RMSNorm, rotary embedding (bit-identical to the HF function) and the q/k/v
+projections (one GEMM) are fused too. Routing stays on the GPU (no host syncs). Up to 512 tokens per call;
+longer prefills, training, mixed-precision layers and GPUs below compute capability 7.0 (e.g. P100) use the eager
+path. `--no-fused` turns it off.
 
 On top of that, generation uses a static KV cache and replays each decode step as one CUDA graph
 ([`q1moe/export/graph_decode.py`](q1moe/export/graph_decode.py)): at batch 1 the step is otherwise bound by
