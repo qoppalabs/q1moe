@@ -294,6 +294,12 @@ class Q1MoESparseBlock(nn.Module):
         orig_shape = hidden_states.shape
         x_flat = hidden_states.reshape(-1, self.hidden_size)
 
+        fused = self._fused_runtime
+        if fused is not None and fused.accepts(x_flat):
+            out, router_out = fused.forward(self, x_flat)
+            out = out.reshape(orig_shape)
+            return (out, router_out.logits) if self.return_tuple else out
+
         prev_logits = None
         token_mask = None
         if self._runtime_tracker is not None:
@@ -314,12 +320,7 @@ class Q1MoESparseBlock(nn.Module):
         topk_idx = router_out.topk_indices  # [T, K]
         topk_w = router_out.topk_probs.to(x_flat.dtype)  # [T, K]
 
-        fused = self._fused_runtime
-        if fused is not None and not fused.accepts(x_flat):
-            fused = None
-        if fused is not None:
-            out = fused.experts_forward(self, x_flat, topk_idx, topk_w)
-        elif self.static_dispatch or x_flat.device.type == "xla":
+        if self.static_dispatch or x_flat.device.type == "xla":
             out = self._forward_static(x_flat, topk_idx, topk_w)
         else:
             num_ffn = self.gate.num_ffn_experts
@@ -391,10 +392,7 @@ class Q1MoESparseBlock(nn.Module):
 
         # 3. Optional Shared Expert (e.g., Qwen1.5-MoE)
         if self.shared_expert is not None:
-            if fused is not None and fused.shared is not None:
-                s_out = fused.shared_forward(x_flat).to(out.dtype)
-            else:
-                s_out = self.shared_expert(x_flat).to(out.dtype)
+            s_out = self.shared_expert(x_flat).to(out.dtype)
             if self.shared_expert_gate is not None:
                 s_gate = torch.sigmoid(self.shared_expert_gate(x_flat.to(self.shared_expert_gate.weight.dtype)))
                 s_out = s_gate.to(out.dtype) * s_out
