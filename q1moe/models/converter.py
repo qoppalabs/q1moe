@@ -611,6 +611,7 @@ def _empty_ternary(
         seed=t.seed,
         ste_mode=t.ste_mode,
         random_signs=t.random_signs,
+        sign_scope=t.sign_scope,
     )
 
 

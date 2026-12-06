@@ -71,7 +71,9 @@ class RetroTrainer:
 
         for mod in self.model.modules():
             if isinstance(mod, (HeteroTernaryRouter, ConstantExpert)):
-                for p in mod.parameters():
+                for name, p in mod.named_parameters():
+                    if isinstance(mod, HeteroTernaryRouter) and name == "bias" and not self.cfg.retro_train.train_router_bias:
+                        continue
                     p.requires_grad_(True)
                     router_params.append(p)
 

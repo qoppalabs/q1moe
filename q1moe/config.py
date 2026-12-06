@@ -17,6 +17,9 @@ class TernaryG128Config:
     group_size: int = 128
     hadamard_rotation: bool = True
     random_signs: bool = True
+    # "tensor": a sign vector seeded per weight (layer tag). "width": one sign vector per input width shared by
+    # every weight, the layout PrismML's llama.cpp (prism.hadamard) can run; see `q1moe export-prism`.
+    sign_scope: str = "tensor"
     seed: int = 0x514D4F45
     grid_steps: int = 15
     alt_iters: int = 4
@@ -78,6 +81,8 @@ class RetroTrainConfig:
     kd_weight: float = 1.0
     ce_weight: float = 0.0
     mode: str = "scales_and_router"
+    # False keeps router biases at their init (0 for plain experts): stock llama.cpp routers have no bias.
+    train_router_bias: bool = True
     gradient_checkpointing: bool = True  # ignored on XLA; without it full-model QAT OOMs on one GPU
 
 
