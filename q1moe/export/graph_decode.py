@@ -8,6 +8,9 @@ install_cuda_graph_generate(model) wraps model.generate: batch-1 greedy/sampling
 repetition_penalty, min_new_tokens, temperature, top_k and top_p (HF processor order) run here; anything
 else falls back to the original generate(). A step that cannot be captured (a host sync in the forward)
 is detected before capture and decoded eagerly instead.
+
+A static cache would make every step attend over all max_cache_len slots. Instead each step attends to the
+power-of-two bucket above its position (K/V and mask cut to that length) and every bucket gets its own graph.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import torch
 import torch.nn as nn
 
 MIN_CACHE_LEN = 512
+MIN_ATTEND_LEN = 256  # smallest attended-length bucket (one CUDA graph per bucket)
 
 # Generation features this decoder does not implement: a truthy value falls back to HF generate().
 _UNSUPPORTED_IF_SET = (
@@ -78,6 +82,25 @@ def _eos_list(gc: Any) -> List[int]:
     return [int(e) for e in (eos if isinstance(eos, (list, tuple)) else [eos])]
 
 
+class _TokenReader:
+    """Device -> host copy of one token that blocks only on that copy, not on work queued after it."""
+
+    def __init__(self, device: torch.device) -> None:
+        self._cuda = device.type == "cuda"
+        self._buf = torch.zeros(1, dtype=torch.long, pin_memory=self._cuda)
+        self._event = torch.cuda.Event() if self._cuda else None
+
+    def copy(self, tok: torch.Tensor) -> None:
+        self._buf.copy_(tok.reshape(1), non_blocking=self._cuda)
+        if self._event is not None:
+            self._event.record()
+
+    def read(self) -> int:
+        if self._event is not None:
+            self._event.synchronize()
+        return int(self._buf[0])
+
+
 class GraphDecoder:
     """Static-cache batch-1 decoder; the per-token step is a CUDA graph on CUDA, eager elsewhere."""
 
@@ -94,8 +117,11 @@ class GraphDecoder:
 
         self._cache_len = 0
         self._cache: Any = None
-        self._graph: Optional[torch.cuda.CUDAGraph] = None
-        self._graph_logits: Optional[torch.Tensor] = None
+        # One graph per attended length (power-of-two buckets of filled positions): attention reads only that
+        # much of the static cache instead of all of it. Each graph holds its logits output tensor.
+        self._graphs: Dict[int, Tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+        self._slice_kv = False  # the cache's update() returns K/V cut to self._attend positions
+        self._attend: Optional[int] = None  # None = whole cache (prefill)
         # Step inputs live at fixed addresses so the captured graph reads the current values.
         self._ids = torch.zeros((1, 1), dtype=torch.long, device=self.device)
         self._pos = torch.zeros((1, 1), dtype=torch.long, device=self.device)
@@ -107,20 +133,43 @@ class GraphDecoder:
         from transformers import StaticCache
 
         try:
-            return StaticCache(config=self.model.config, max_cache_len=max_len)
+            cache = StaticCache(config=self.model.config, max_cache_len=max_len)
         except TypeError:  # transformers < 4.56
             dtype = self.model.get_input_embeddings().weight.dtype
-            return StaticCache(
+            cache = StaticCache(
                 config=self.model.config, max_batch_size=1, max_cache_len=max_len, device=self.device, dtype=dtype
             )
+        # Plain static layers only: sliding-window layers are ring buffers, so a prefix cut would be wrong.
+        layers = getattr(cache, "layers", None)
+        self._slice_kv = (
+            all(type(lay).__name__ == "StaticLayer" for lay in layers)
+            if layers is not None
+            else type(cache).__name__ == "StaticCache"
+        )
+        if self._slice_kv:
+            update = cache.update
+
+            def sliced_update(key_states: torch.Tensor, value_states: torch.Tensor, *args: Any, **kwargs: Any):
+                keys, values = update(key_states, value_states, *args, **kwargs)
+                n = self._attend
+                return (keys, values) if n is None else (keys[..., :n, :], values[..., :n, :])
+
+            cache.update = sliced_update
+        return cache
+
+    def _attend_len(self, pos: int) -> int:
+        """Positions the step writing `pos` attends to: the power of two above pos (at least MIN_ATTEND_LEN)."""
+        if not self._slice_kv:
+            return self._cache_len
+        return min(self._cache_len, max(MIN_ATTEND_LEN, 1 << pos.bit_length()))
 
     def _prepare_cache(self, needed: int) -> None:
         cache_len = max(MIN_CACHE_LEN, 1 << (needed - 1).bit_length())
         if self.max_positions:
             cache_len = min(cache_len, self.max_positions)
         if cache_len != self._cache_len:
-            # One cache (and graph) at a time: a longer conversation moves to the next power of two.
-            self._graph = self._graph_logits = self._cache = None
+            # One cache (and its graphs) at a time: a longer conversation moves to the next power of two.
+            self._graphs, self._cache = {}, None
             self._cache = self._new_cache(cache_len)
             self._mask = torch.zeros((1, 1, 1, cache_len), dtype=torch.bool, device=self.device)
             self._cache_len = cache_len
@@ -157,19 +206,25 @@ class GraphDecoder:
         layers = getattr(self._cache, "layers", None) or []
         return [lay.cumulative_length for lay in layers if isinstance(getattr(lay, "cumulative_length", None), torch.Tensor)]
 
-    def _step(self) -> torch.Tensor:
+    def _step(self, pos: int) -> torch.Tensor:
+        """Logits of the token in self._ids written at position `pos` (inputs already set)."""
         assert self._mask is not None
-        if self._graph is not None:
-            self._graph.replay()
-            assert self._graph_logits is not None
-            return self._graph_logits
-        if self.use_graph:
-            return self._capture()
-        return self._forward(self._ids, self._pos, self._cache_pos, self._mask)
+        n = self._attend_len(pos)
+        entry = self._graphs.get(n)
+        if entry is not None:
+            entry[0].replay()
+            return entry[1]
+        mask = self._mask[..., :n]
+        self._attend = n if n < self._cache_len else None
+        try:
+            if self.use_graph:
+                return self._capture(n, mask)
+            return self._forward(self._ids, self._pos, self._cache_pos, mask)
+        finally:
+            self._attend = None
 
-    def _capture(self) -> torch.Tensor:
+    def _capture(self, n: int, mask: torch.Tensor) -> torch.Tensor:
         """Warm up the step with host syncs forbidden, then capture it; on any failure decode eagerly."""
-        assert self._mask is not None
         counters = self._counters()
         saved = [c.clone() for c in counters]
         current = torch.cuda.current_stream(self.device)
@@ -181,7 +236,7 @@ class GraphDecoder:
                 warnings.filterwarnings("ignore", message="Synchronization debug mode is a prototype")
                 torch.cuda.set_sync_debug_mode("error")
                 try:
-                    self._forward(self._ids, self._pos, self._cache_pos, self._mask)
+                    self._forward(self._ids, self._pos, self._cache_pos, mask)
                 finally:
                     torch.cuda.set_sync_debug_mode(prev_mode)
             current.wait_stream(side)
@@ -189,7 +244,7 @@ class GraphDecoder:
                 c.copy_(s)  # the warm-up advanced the cache's write position
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-                logits = self._forward(self._ids, self._pos, self._cache_pos, self._mask)
+                logits = self._forward(self._ids, self._pos, self._cache_pos, mask)
         except Exception as exc:  # noqa: BLE001 - any capture problem: keep decoding eagerly
             torch.cuda.set_sync_debug_mode(prev_mode)
             torch.cuda.synchronize(self.device)
@@ -198,8 +253,8 @@ class GraphDecoder:
             self.use_graph = False
             self.disabled_reason = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
             warnings.warn(f"CUDA-graph decode disabled, decoding eagerly: {self.disabled_reason}", stacklevel=3)
-            return self._forward(self._ids, self._pos, self._cache_pos, self._mask)
-        self._graph, self._graph_logits = graph, logits
+            return self._forward(self._ids, self._pos, self._cache_pos, mask)
+        self._graphs[n] = (graph, logits)
         graph.replay()
         return logits
 
@@ -244,22 +299,31 @@ class GraphDecoder:
         seen = torch.zeros((1, logits.shape[-1]), dtype=torch.bool, device=self.device)
         seen[0, input_ids[0]] = True
         tok = self._select(logits, seen, 0, gc, eos)
+        reader = _TokenReader(self.device)
         new: List[int] = []
+        nxt = tok
         for step in range(max_new_tokens):
-            t = int(tok.item())
+            reader.copy(tok)
+            last = step == max_new_tokens - 1
+            if not last:
+                # Queue the next step from the device-side token before the host reads it, so the GPU never
+                # idles on Python. After an EOS that step is wasted and its cache write is dropped by the
+                # next _prepare_cache().
+                seen.index_fill_(1, tok, True)
+                pos = n_prompt + step
+                self._ids.copy_(tok.view(1, 1))
+                self._pos.fill_(pos)
+                self._cache_pos.fill_(pos)
+                assert self._mask is not None
+                self._mask[..., pos] = True
+                nxt = self._select(self._step(pos), seen, step + 1, gc, eos)
+            t = reader.read()
             new.append(t)
             if streamer is not None:
-                streamer.put(tok.cpu())
-            if t in eos or step == max_new_tokens - 1:
+                streamer.put(torch.tensor([t]))
+            if t in eos or last:
                 break
-            seen.index_fill_(1, tok, True)
-            pos = n_prompt + step
-            self._ids.copy_(tok.view(1, 1))
-            self._pos.fill_(pos)
-            self._cache_pos.fill_(pos)
-            assert self._mask is not None
-            self._mask[..., pos] = True
-            tok = self._select(self._step(), seen, step + 1, gc, eos)
+            tok = nxt
         if streamer is not None:
             streamer.end()
         out = torch.tensor([new], dtype=input_ids.dtype, device=self.device)
@@ -279,7 +343,7 @@ class GraphDecoder:
             self._pos.fill_(pos)
             self._cache_pos.fill_(pos)
             self._mask[..., pos] = True
-            rows.append(self._step().clone())  # graph output is overwritten by the next replay
+            rows.append(self._step(pos).clone())  # graph output is overwritten by the next replay
         return torch.cat(rows, dim=0)
 
     def maybe_generate(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Optional[torch.Tensor]:
@@ -306,7 +370,7 @@ class GraphDecoder:
         except Exception as exc:  # noqa: BLE001 - e.g. a transformers version without this cache API
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
-            self._cache_len, self._cache, self._graph, self._graph_logits = 0, None, None, None
+            self._cache_len, self._cache, self._graphs = 0, None, {}
             warnings.warn(f"Static-cache decode failed ({type(exc).__name__}: {exc}); using HF generate()", stacklevel=3)
             return None
 

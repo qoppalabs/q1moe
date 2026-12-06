@@ -39,17 +39,59 @@ and `generation_config.json` of the base model are downloaded from Hugging Face;
 offline use. Replies stop at the chat end-of-turn token and use the base model's repetition penalty; pass
 `--repetition-penalty 1.1` if a heavily compressed model starts looping.
 
-On CUDA, `chat` and `serve` run the routed experts through fused Triton kernels
-([`q1moe/quant/tq1_triton.py`](q1moe/quant/tq1_triton.py)) that read the packed trits directly instead of
-unpacking each expert to an FP16 matrix, with all experts of a layer in two launches (gate+up, down) and routing
-kept on the GPU (no host syncs). Up to 512 tokens per call; longer prefills, training and mixed-precision layers
-use the eager path. `--no-fused` turns it off.
+On CUDA, `chat` and `serve` run each MoE layer through fused Triton kernels
+([`q1moe/quant/tq1_triton.py`](q1moe/quant/tq1_triton.py), [`q1moe/export/fused_kernels.py`](q1moe/export/fused_kernels.py))
+in about 11 launches instead of ~85 small ops: one fp32 GEMV for router + shared-expert gate + constant-expert
+alphas, one routing kernel (softmax, top-k, ODP, TC-MoE signs, zero-computation weights), sign+Hadamard rotation,
+gate+up and down matmuls that read the packed trits directly (split over K so batch-1 decode fills the GPU,
+autotuned on first load), SwiGLU, the shared expert and one combine kernel. RMSNorm, rotary embedding (bit-identical
+to the HF function) and the q/k/v projections (one GEMM) are fused too. Routing stays on the GPU (no host
+syncs). Up to 512 tokens per call; longer prefills, training and mixed-precision layers use the eager path.
+`--no-fused` turns it off.
 
 On top of that, generation uses a static KV cache and replays each decode step as one CUDA graph
 ([`q1moe/export/graph_decode.py`](q1moe/export/graph_decode.py)): at batch 1 the step is otherwise bound by
-Python/dispatch overhead for thousands of small ops, not by the GPU. Greedy and sampling (repetition penalty,
-temperature, top-k, top-p) run there; other `generate()` options, or a step that cannot be captured, fall back
-automatically. `--no-cuda-graph` turns it off.
+Python/dispatch overhead for thousands of small ops, not by the GPU. The next step is queued before the host
+reads the current token, so the GPU does not wait on Python between tokens, and each step attends only to the
+power-of-two bucket of filled cache positions (one graph per bucket) instead of the whole static cache. Greedy and sampling (repetition
+penalty, temperature, top-k, top-p) run there; other `generate()` options, or a step that cannot be captured, fall
+back automatically. `--no-cuda-graph` turns it off.
+
+## Run on PrismML llama.cpp (PTQ1_0)
+
+[PrismML's llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) has CPU (x86/ARM), CUDA, Metal, Vulkan and
+SYCL kernels for `PTQ1_0`, which stores exactly our ternary g128 groups (128 trits + one fp16 scale in 28 bytes,
+1.75 bpw) in another byte order. The native GGUF already writes its ternary tensors as `PTQ1_0` (type 143;
+older files used a private id 41, which upstream llama.cpp now uses for `Q1_0`, and still load here).
+
+The fork rotates matmul inputs itself (`prism.hadamard`: the same normalized Sylvester Hadamard, block 128) but
+with one sign vector per input width and the stock architecture graph. So a Prism-targeted model is converted
+with shared signs and without MoE++ zero/copy/constant experts, TC-MoE, gating residuals or router biases, then
+retro-trained as usual (a different model: check `q1moe diagnose` against the default one):
+
+```yaml
+# prism.yaml -> q1moe run-all --config prism.yaml ...
+ternary: {sign_scope: width}
+moe_pp: {num_zero_experts: 0, num_copy_experts: 0, num_constant_experts: 0, gating_residuals: false}
+tc_moe: {enabled: false, target_skip_ratio: 0.0}
+mc_moe: {enabled: false}
+retro_train: {train_router_bias: false}
+auto_feedback: {min_skip_ratio: 0.0}
+```
+
+```bash
+q1moe export-prism --checkpoint checkpoints/qwen15_prism/tuned --out checkpoints/qwen15_prism_hf
+# in a PrismML-Eng/llama.cpp checkout; Qwen1.5-MoE (qwen2moe) first needs:
+#   git apply /path/to/q1moe/cpp/prism_qwen2moe_hadamard.patch
+python convert_hf_to_gguf.py checkpoints/qwen15_prism_hf --outtype f16 --outfile qwen15-f16.gguf
+llama-quantize --pure --tensor-type '\.(ffn_gate_exps|ffn_up_exps|ffn_down_exps)\.weight$=ptq1_0' \
+  --tensor-type '.*=f16' qwen15-f16.gguf qwen15-ptq1_0.gguf PTQ1_0
+```
+
+`export-prism` writes an HF checkpoint of the folded fp16 weights (exactly trits × fp16 scale, so the `PTQ1_0`
+pack is lossless), the tokenizer and the `hadamard_packing.json` manifest the fork's converter reads, refuses
+models it cannot express, and prints the `llama-quantize` line for that model (it adds the shared expert when it
+is ternary). On a mini Qwen2-MoE the fork's CPU build matches the PyTorch logits to KL 9e-8.
 
 ## Diagnose looping or bad replies
 
@@ -86,6 +128,18 @@ python3 -m q1moe.cli run-all --device tpu --out checkpoints/qwen15_tpu --gguf ch
 # Distill on your own chats too (one {"messages": [{"role": ..., "content": ...}]} per line).
 # The 32 built-in chats are only ~2.2k tokens; more data is the main lever for output quality.
 python3 -m q1moe.cli run-all --calib-jsonl my_chats.jsonl --out checkpoints/qwen15_run --device auto
+```
+
+The shared expert stays FP16 by default and is then the largest per-token read at batch 1 (~1.66 GB for
+Qwen1.5-MoE, ~1.1 ms on an A100). To make it ternary like the routed experts (1.75 bpw, ~0.18 GB), convert with
+a config that sets it; retro-training then also trains its group scales, and the GGUF loader, `chat`/`serve`
+and the fused kernels pick it up automatically. It changes the model, so compare `q1moe diagnose` KL/loop
+metrics against the FP16-shared run before switching:
+
+```yaml
+# shared_ternary.yaml -> q1moe run-all --config shared_ternary.yaml ...
+ternary:
+  quantize_shared_experts: true
 ```
 
 ```bash

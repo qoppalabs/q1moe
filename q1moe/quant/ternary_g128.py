@@ -20,6 +20,14 @@ TQ1_G128_GROUP_SIZE = 128
 TQ1_G128_PACKED_BYTES = 26
 TQ1_G128_SCALE_BYTES = 2  # FP16 scale prefix in every serialized block
 TQ1_G128_TOTAL_BYTES_PER_GROUP = TQ1_G128_SCALE_BYTES + TQ1_G128_PACKED_BYTES  # 28 B/group = 1.75 bpw
+SIGN_SCOPES = ("tensor", "width")
+
+
+def sign_tag(layer_tag: str, in_features: int, sign_scope: str = "tensor") -> str:
+    """PRNG tag of a layer's Rademacher signs: its own tag, or one shared tag per input width."""
+    if sign_scope not in SIGN_SCOPES:
+        raise ValueError(f"sign_scope must be one of {SIGN_SCOPES}, got {sign_scope!r}")
+    return layer_tag if sign_scope == "tensor" else f"width{int(in_features)}"
 
 
 def _rotated_act_diag_approx(
@@ -184,6 +192,7 @@ class TernaryG128Linear(nn.Module):
         ste_mode: bool = False,
         *,
         random_signs: bool = True,
+        sign_scope: str = "tensor",
     ) -> None:
         super().__init__()
         self.in_features = int(in_features)
@@ -209,9 +218,10 @@ class TernaryG128Linear(nn.Module):
         )
         self.scales = nn.Parameter(torch.ones((self.num_groups, 1), dtype=torch.float32))
         if self.hadamard_rotation and random_signs:
+            tag = sign_tag(self.layer_tag, self.in_features, sign_scope)
             self.register_buffer(
                 "signs",
-                deterministic_sign_vector(self.in_features, self.seed, self.layer_tag, dtype=torch.float32),
+                deterministic_sign_vector(self.in_features, self.seed, tag, dtype=torch.float32),
             )
         else:
             self.register_buffer("signs", None)
@@ -246,6 +256,7 @@ class TernaryG128Linear(nn.Module):
             seed=cfg.seed,
             ste_mode=cfg.ste_mode,
             random_signs=cfg.random_signs,
+            sign_scope=cfg.sign_scope,
         ).to(device=device)
 
         if cfg.hadamard_rotation:
@@ -309,7 +320,9 @@ class TernaryG128Linear(nn.Module):
         w_f = weights_3d.detach().float()
         if cfg.hadamard_rotation and cfg.random_signs:
             signs_list = [
-                deterministic_sign_vector(in_features, cfg.seed, tag, device=device, dtype=torch.float32)
+                deterministic_sign_vector(
+                    in_features, cfg.seed, sign_tag(tag, in_features, cfg.sign_scope), device=device, dtype=torch.float32
+                )
                 for tag in layer_tags
             ]
             signs_mat = torch.stack(signs_list, dim=0)  # [E, in_features]
@@ -357,6 +370,7 @@ class TernaryG128Linear(nn.Module):
                 seed=cfg.seed,
                 ste_mode=cfg.ste_mode,
                 random_signs=cfg.random_signs,
+                sign_scope=cfg.sign_scope,
             ).to(device=device)
             if signs_list is not None and mod.signs is not None:
                 mod.signs.copy_(signs_list[e_idx])

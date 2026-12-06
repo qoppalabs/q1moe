@@ -231,6 +231,23 @@ def _cmd_auto_feedback(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_prism(args: argparse.Namespace) -> int:
+    from q1moe.export.prism_export import export_prism_hf, prism_quantize_args
+    from q1moe.models.converter import load_converted_q1moe_checkpoint
+
+    import shlex
+
+    model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device="cpu")
+    out = export_prism_hf(model, cfg, args.out, tokenizer_source=args.hf_model)
+    quant = " ".join(shlex.quote(a) for a in prism_quantize_args(model))
+    print(f"[q1moe] Wrote {out}. With PrismML llama.cpp (github.com/PrismML-Eng/llama.cpp):", flush=True)
+    print(f"  python convert_hf_to_gguf.py {out} --outtype f16 --outfile model-f16.gguf")
+    print(f"  llama-quantize {quant} model-f16.gguf model-ptq1_0.gguf PTQ1_0")
+    if getattr(model.config, "model_type", "") == "qwen2_moe":
+        print("  (qwen2moe needs cpp/prism_qwen2moe_hadamard.patch applied to that llama.cpp first)")
+    return 0
+
+
 def _cmd_export_gguf(args: argparse.Namespace) -> int:
     from q1moe.export.gguf_writer import export_q1moe_to_gguf
     from q1moe.models.converter import (
@@ -606,6 +623,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_gguf.add_argument("--out", required=True)
     p_gguf.add_argument("--mode", choices=["q1moe_native", "stock_compat"], default="q1moe_native")
     p_gguf.set_defaults(func=_cmd_export_gguf)
+
+    p_prism = sub.add_parser(
+        "export-prism", help="Export an HF checkpoint for PrismML llama.cpp (PTQ1_0 + prism.hadamard)"
+    )
+    p_prism.add_argument("--checkpoint", required=True)
+    p_prism.add_argument("--out", required=True, help="output directory")
+    p_prism.add_argument("--hf-model", default=None, help="tokenizer source (default: the checkpoint's base model)")
+    p_prism.set_defaults(func=_cmd_export_prism)
 
     p_all = sub.add_parser("run-all", help="Stream-convert, auto-feedback retro-train, and export GGUF")
     p_all.add_argument("--model", default="Qwen/Qwen1.5-MoE-A2.7B-Chat")

@@ -1,18 +1,17 @@
 # Q1MoE llama.cpp Integration Reference Patch (GGML_TYPE_TQ1_G128 + Zero-Compute MoE)
 # Apply automatically via: python scripts/integrate_llama_cpp.py --llama-cpp-dir /path/to/llama.cpp
 
-1. ggml/include/ggml.h:
-   Add enum value in `enum ggml_type`:
-     GGML_TYPE_TQ1_G128 = 41,
+1. Ternary tensor type:
+   GGUF files store ternary g128 weights as GGML_TYPE_PTQ1_0 = 143 (block_ptq1_0 from PrismML's llama.cpp,
+   github.com/PrismML-Eng/llama.cpp: qs[24] + qh[2] + fp16 d, 28 bytes / 128 weights = 1.75 bpw), so a
+   PrismML checkout already has the matmul kernels. q1moe/export/ptq1.py converts to/from the layout below.
+   Older files used GGML_TYPE_TQ1_G128 = 41, which upstream llama.cpp now assigns to Q1_0:
+     typedef struct { ggml_half d; uint8_t qs[26]; } block_tq1_g128;  // 5 trits/byte, LSB-first digits
 
-2. ggml/src/ggml-common.h:
-   Add packed ternary g128 block (28 bytes / 128 weights = 1.75 bpw):
-     #define QK_TQ1_G128 128
-     typedef struct {
-         ggml_half d;
-         uint8_t qs[26];
-     } block_tq1_g128;
-     static_assert(sizeof(block_tq1_g128) == 28, "wrong block_tq1_g128 size");
+   Models converted with ternary.sign_scope=width and no MoE++/TC-MoE/gating residuals need none of the
+   steps below: `q1moe export-prism` + prism_qwen2moe_hadamard.patch run them on the fork as-is.
+
+2. (removed: the PTQ1_0 block type replaces block_tq1_g128)
 
 3. ggml/src/ggml-cpu/ops.cpp (ggml_compute_forward_mul_mat_id):
    Guard Zero-Computation Expert slots (id < 0 || id >= n_expert) so skipped tokens

@@ -1,4 +1,4 @@
-"""Pure-Python GGUF v3 binary writer/reader supporting TQ1_G128 and stock_compat modes."""
+"""Pure-Python GGUF v3 binary writer/reader: ternary experts as PTQ1_0 (q1moe_native) or FP16 (stock_compat)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from q1moe.config import Q1MoEConfig
+from q1moe.export.ptq1 import ptq1_to_tq1, tq1_to_ptq1
 from q1moe.models.inspector import find_decoder_layers
 from q1moe.models.tc_router import Q1MoESparseBlock
 from q1moe.quant.hadamard import apply_inverse_orthogonal_rotation
@@ -34,7 +35,13 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_I32 = 26
-GGML_TYPE_TQ1_G128 = 41  # Q1MoE custom 1.75 bpw block_tq1_g128 (28 bytes / 128 weights)
+# Ternary g128 (1.75 bpw, 28 bytes / 128 weights) is written as PrismML llama.cpp's PTQ1_0: the same trits and
+# fp16 scale in its byte layout (q1moe.export.ptq1). Files from before used a private id 41, which upstream
+# llama.cpp has since given to Q1_0; the reader still accepts them.
+GGML_TYPE_PTQ1_0 = 143
+GGML_TYPE_TQ1_G128 = GGML_TYPE_PTQ1_0  # the native ternary type of new files
+GGML_TYPE_TQ1_G128_LEGACY = 41
+TERNARY_TYPES = (GGML_TYPE_PTQ1_0, GGML_TYPE_TQ1_G128_LEGACY)
 
 
 def _pack_string(text: str) -> bytes:
@@ -232,8 +239,8 @@ class GGUFReader:
     def read_tensor(self, name: str) -> np.ndarray:
         """Return tensor data (memory-mapped, zero-copy).
 
-        F32/F16 -> float arrays in PyTorch shape; TQ1_G128 -> uint8 [..., groups, 28] with
-        leading dims = shape[:-2] experts (if 3D) and groups = out * in / 128.
+        F32/F16 -> float arrays in PyTorch shape; ternary (PTQ1_0 or legacy TQ1_G128) -> uint8 [groups, 28] TQ1_G128
+        blocks (fp16 scale + 26 packed bytes; PTQ1_0 is transcoded, so that one is a copy), groups = numel / 128.
         """
         meta = self.tensors[name]
         shape = self.tensor_shape(name)
@@ -245,10 +252,11 @@ class GGUFReader:
             return np.frombuffer(self._raw, dtype=np.float16, count=n, offset=off).reshape(shape)
         if meta.ggml_type == GGML_TYPE_I32:
             return np.frombuffer(self._raw, dtype=np.int32, count=n, offset=off).reshape(shape)
-        if meta.ggml_type == GGML_TYPE_TQ1_G128:
+        if meta.ggml_type in TERNARY_TYPES:
             groups = n // 128
             flat = np.frombuffer(self._raw, dtype=np.uint8, count=groups * TQ1_G128_TOTAL_BYTES_PER_GROUP, offset=off)
-            return flat.reshape(groups, 28)
+            blocks = flat.reshape(groups, 28)
+            return ptq1_to_tq1(blocks) if meta.ggml_type == GGML_TYPE_PTQ1_0 else blocks
         raise ValueError(f"Unsupported ggml type {meta.ggml_type} for tensor {name}")
 
     def _decode_val(self, raw: bytes, pos: int, vtype: int) -> Tuple[Any, int]:
@@ -302,10 +310,14 @@ def _linear_to_f16_bytes(lin: torch.nn.Module) -> bytes:
 
 
 def _zero_tq1_bytes(num_groups: int) -> bytes:
-    """Placeholder TQ1 blocks for a dense expert's slot: scale 0, all trits 0 (byte 121)."""
+    """Placeholder ternary blocks (PTQ1_0) for a dense expert's slot: scale 0, all trits 0."""
     blocks = np.full((num_groups, TQ1_G128_TOTAL_BYTES_PER_GROUP), 121, dtype=np.uint8)
     blocks[:, :2] = 0
-    return blocks.tobytes()
+    return tq1_to_ptq1(blocks).tobytes()
+
+
+def _ptq1_layer_bytes(layer: TernaryG128Linear) -> bytes:
+    return tq1_to_ptq1(pack_ternary_layer_bytes(layer)).tobytes()
 
 
 def export_q1moe_to_gguf(
@@ -348,6 +360,7 @@ def export_q1moe_to_gguf(
     writer.add_uint32("q1moe.hadamard_block_size", cfg.ternary.group_size if cfg.ternary.hadamard_rotation else 1)
     writer.add_uint32("q1moe.hadamard_seed", cfg.ternary.seed & 0xFFFFFFFF)
     writer.add_bool("q1moe.random_signs", cfg.ternary.random_signs)
+    writer.add_string("q1moe.sign_scope", cfg.ternary.sign_scope)
     writer.add_uint32("q1moe.zero_expert_count", first_moe.gate.num_zero_experts)
     writer.add_string_array("q1moe.zero_expert_types", first_moe.zero_expert_types)
     writer.add_bool("q1moe.tc_moe_enabled", first_moe.gate.tc_enabled)
@@ -480,7 +493,7 @@ def export_q1moe_to_gguf(
                         e_shape,
                         GGML_TYPE_TQ1_G128,
                         lambda m=mlp, p=proj_attr, d=frozenset(dense_ids), g=groups: b"".join(
-                            _zero_tq1_bytes(g) if e in d else pack_ternary_layer_bytes(getattr(exp, p)).tobytes()
+                            _zero_tq1_bytes(g) if e in d else _ptq1_layer_bytes(getattr(exp, p))
                             for e, exp in enumerate(m.experts)
                         ),
                         nbytes=n_ffn * groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
@@ -524,7 +537,7 @@ def export_q1moe_to_gguf(
                             f"blk.{l_idx}.{gguf_shexp}.weight",
                             (lin.out_features, lin.in_features),
                             GGML_TYPE_TQ1_G128,
-                            lambda p=lin: pack_ternary_layer_bytes(p).tobytes(),
+                            lambda p=lin: _ptq1_layer_bytes(p),
                             nbytes=lin.num_groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
                         )
                     else:
