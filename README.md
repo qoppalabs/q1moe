@@ -39,17 +39,23 @@ and `generation_config.json` of the base model are downloaded from Hugging Face;
 offline use. Replies stop at the chat end-of-turn token and use the base model's repetition penalty; pass
 `--repetition-penalty 1.1` if a heavily compressed model starts looping.
 
-On CUDA, `chat` and `serve` run the routed experts through fused Triton kernels
-([`q1moe/quant/tq1_triton.py`](q1moe/quant/tq1_triton.py)) that read the packed trits directly instead of
-unpacking each expert to an FP16 matrix, with all experts of a layer in two launches (gate+up, down) and routing
-kept on the GPU (no host syncs). Up to 512 tokens per call; longer prefills, training and mixed-precision layers
-use the eager path. `--no-fused` turns it off.
+On CUDA, `chat` and `serve` run each MoE layer through fused Triton kernels
+([`q1moe/quant/tq1_triton.py`](q1moe/quant/tq1_triton.py), [`q1moe/export/fused_kernels.py`](q1moe/export/fused_kernels.py))
+in about 11 launches instead of ~85 small ops: one fp32 GEMV for router + shared-expert gate + constant-expert
+alphas, one routing kernel (softmax, top-k, ODP, TC-MoE signs, zero-computation weights), sign+Hadamard rotation,
+gate+up and down matmuls that read the packed trits directly (split over K so batch-1 decode fills the GPU,
+autotuned on first load), SwiGLU, the shared expert and one combine kernel. RMSNorm, rotary embedding (bit-identical
+to the HF function) and the q/k/v projections (one GEMM) are fused too. Routing stays on the GPU (no host
+syncs). Up to 512 tokens per call; longer prefills, training and mixed-precision layers use the eager path.
+`--no-fused` turns it off.
 
 On top of that, generation uses a static KV cache and replays each decode step as one CUDA graph
 ([`q1moe/export/graph_decode.py`](q1moe/export/graph_decode.py)): at batch 1 the step is otherwise bound by
-Python/dispatch overhead for thousands of small ops, not by the GPU. Greedy and sampling (repetition penalty,
-temperature, top-k, top-p) run there; other `generate()` options, or a step that cannot be captured, fall back
-automatically. `--no-cuda-graph` turns it off.
+Python/dispatch overhead for thousands of small ops, not by the GPU. The next step is queued before the host
+reads the current token, so the GPU does not wait on Python between tokens, and each step attends only to the
+power-of-two bucket of filled cache positions (one graph per bucket) instead of the whole static cache. Greedy and sampling (repetition
+penalty, temperature, top-k, top-p) run there; other `generate()` options, or a step that cannot be captured, fall
+back automatically. `--no-cuda-graph` turns it off.
 
 ## Diagnose looping or bad replies
 
@@ -86,6 +92,18 @@ python3 -m q1moe.cli run-all --device tpu --out checkpoints/qwen15_tpu --gguf ch
 # Distill on your own chats too (one {"messages": [{"role": ..., "content": ...}]} per line).
 # The 32 built-in chats are only ~2.2k tokens; more data is the main lever for output quality.
 python3 -m q1moe.cli run-all --calib-jsonl my_chats.jsonl --out checkpoints/qwen15_run --device auto
+```
+
+The shared expert stays FP16 by default and is then the largest per-token read at batch 1 (~1.66 GB for
+Qwen1.5-MoE, ~1.1 ms on an A100). To make it ternary like the routed experts (1.75 bpw, ~0.18 GB), convert with
+a config that sets it; retro-training then also trains its group scales, and the GGUF loader, `chat`/`serve`
+and the fused kernels pick it up automatically. It changes the model, so compare `q1moe diagnose` KL/loop
+metrics against the FP16-shared run before switching:
+
+```yaml
+# shared_ternary.yaml -> q1moe run-all --config shared_ternary.yaml ...
+ternary:
+  quantize_shared_experts: true
 ```
 
 ```bash
