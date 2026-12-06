@@ -42,22 +42,34 @@ offline use. Replies stop at the chat end-of-turn token and use the base model's
 On CUDA, `chat` and `serve` run each MoE layer through fused Triton kernels
 ([`q1moe/quant/tq1_triton.py`](q1moe/quant/tq1_triton.py), [`q1moe/export/fused_kernels.py`](q1moe/export/fused_kernels.py))
 in about 11 launches instead of ~85 small ops: one fp32 GEMV for router + shared-expert gate + constant-expert
-alphas, one routing kernel (softmax, top-k, ODP, TC-MoE signs, zero-computation weights), sign+Hadamard rotation
-fused with Q8 activation quantization, gate+up and down matmuls that read the packed trits directly and multiply
-them with int8 `dp4a` (raw digits {0,1,2}, the bias removed with the exact integer activation sum, as PrismML's
-PTQ1_0 kernels do; split over K so batch-1 decode fills the GPU, autotuned on first load), SwiGLU, the shared
-expert and one combine kernel. When every expert shares one rotation (`ternary.sign_scope: width`) the
+alphas, one routing kernel (softmax, top-k, ODP with the batch's entropy protection, TC-MoE signs,
+zero-computation weights), sign + butterfly-Hadamard rotation fused with Q8 activation quantization, gate+up and
+down matmuls that read the packed trits directly, SwiGLU, the shared expert and one combine kernel. Decode
+multiplies with int8 `dp4a` (raw digits {0,1,2}, the bias removed with the exact integer activation sum, as
+PrismML's PTQ1_0 kernels do; split over K so a single token fills the GPU, autotuned on first load). Prefill (64+
+expert assignments) sorts the assignments by expert on the GPU and runs tensor-core tiles per expert: int8 on
+compute capability 8.0+, fp16 below. When every expert shares one rotation (`ternary.sign_scope: width`) the
 activations are rotated once per token instead of once per expert slot. `Q1MOE_TQ1_FP32=1` keeps fp32
 activations (exact, slower). RMSNorm, rotary embedding (bit-identical to the HF function) and the q/k/v
-projections (one GEMM) are fused too. Routing stays on the GPU (no host syncs). Up to 512 tokens per call;
-longer prefills, training, mixed-precision layers and GPUs below compute capability 7.0 (e.g. P100) use the eager
-path. `--no-fused` turns it off.
+projections (one GEMM) are fused too, and ternary attention / output head (`ternary.quantize_attention`,
+`ternary.quantize_lm_head`: model changes, retrain and check) run through the same int8 kernels and stay
+1.75 bpw in the GGUF. Routing stays on the GPU (no host syncs). Up to 4096 tokens per call; longer prompts,
+training, mixed-precision layers and GPUs below compute capability 7.0 (e.g. P100) use the eager path.
+`--no-fused` turns it off.
+
+The C++ kernel (`cpp/`, CPU) is built for the host CPU (`-march=native`, `-DQ1MOE_NATIVE=OFF` to disable) and uses
+AVX2/FMA when available; `Q1MOE_CPP_INT8=1` switches it to Q8 activations with an int8 `maddubs` dot (about 3x
+the scalar speed on the benchmark, at the int8 activation error).
 
 On top of that, generation uses a static KV cache and replays each decode step as one CUDA graph
 ([`q1moe/export/graph_decode.py`](q1moe/export/graph_decode.py)): at batch 1 the step is otherwise bound by
 Python/dispatch overhead for thousands of small ops, not by the GPU. The next step is queued before the host
 reads the current token, so the GPU does not wait on Python between tokens, and each step attends only to the
-power-of-two bucket of filled cache positions (one graph per bucket) instead of the whole static cache. Greedy and sampling (repetition
+power-of-two bucket of filled cache positions (one graph per bucket) instead of the whole static cache.
+`Q1MOE_KV_INT8=1` stores the KV cache as int8 (one scale per head and position: half the cache memory and read
+traffic) and decodes with a Triton flash-decoding kernel that reads it directly
+([`q1moe/export/kv_quant.py`](q1moe/export/kv_quant.py)); it changes numerics slightly, so check it with
+`diagnose` before relying on it. Greedy and sampling (repetition
 penalty, temperature, top-k, top-p) run there; other `generate()` options, or a step that cannot be captured, fall
 back automatically. `--no-cuda-graph` turns it off.
 
