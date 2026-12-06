@@ -130,6 +130,10 @@ over 16 tokens) or regress from the first clean cycle fail the SLA and are not e
 
 ## Quickstart (GPU / TPU / NixOS)
 
+On Kaggle, import [`notebooks/q1moe_kaggle.ipynb`](notebooks/q1moe_kaggle.ipynb) (*File -> Import Notebook*, GitHub
+URL; accelerator GPU T4 x2, Internet on): install, retrain (PrismML-compatible preset or full q1moe), `diagnose`,
+chat and the optional PrismML llama.cpp export in order.
+
 ```bash
 # Auto-detect CUDA GPU or Colab TPU (torch_xla)
 python3 -m q1moe.cli run-all \
