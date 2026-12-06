@@ -77,7 +77,7 @@ class _SwiGLUStack:
     bs_mid: int
     shared_in: bool = False  # one sign vector for every expert and gate/up: rotate x once per token
     signs_in: Optional[torch.Tensor] = None  # [E, 1, hidden] contiguous gate signs (shared_in)
-    prefill_int8: bool = True  # int8 tensor-core prefill (compute capability 8.0+); fp16 dot otherwise
+    prefill_int8: bool = True  # int8 tensor-core prefill (compute capability 8.0+); else prefill runs the fp32 path
 
     @classmethod
     def build(cls, modules: List[nn.Module]) -> Optional[_SwiGLUStack]:
@@ -146,15 +146,9 @@ class _SwiGLUStack:
         expert eid[a] applied to x[a // kslots] (4 launches: rotate+quantize, gate+up, SwiGLU+rotate+quantize,
         down). Activations go through Q8 and an int8 dot unless Q1MOE_TQ1_FP32=1 (fp32 activations)."""
         if not INT8_ACTIVATIONS:
-            from q1moe.quant.tq1_triton import rotate_rows, swiglu_rotate, tq1_rows_partials
-
-            xr = rotate_rows(x, eid, self.signs_gu, 2, kslots, self.rot_in, self.bs_in)
-            gu = tq1_rows_partials(xr, self.packed_gu, self.scales_gu, eid, self.inter, 2)
-            h = swiglu_rotate(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
-            return tq1_rows_partials(h, self.packed_d, self.scales_d, eid, self.hidden, 1)
+            return self._partials_fp32(x, eid, kslots)
 
         from q1moe.quant.tq1_triton import (
-            SCALES_FP16,
             SCALES_PLANE,
             SCALES_WORD,
             expert_tiles,
@@ -166,7 +160,10 @@ class _SwiGLUStack:
         )
 
         grouped = eid.shape[0] >= GROUPED_MIN_ASSIGNMENTS and grouped_block_n(self.inter) and grouped_block_n(self.hidden)
-        mode = (SCALES_PLANE if self.prefill_int8 else SCALES_FP16) if grouped else SCALES_WORD
+        if grouped and not self.prefill_int8:
+            # No int8 tensor cores (< sm_80): the fp16 grouped kernel took ~19 s per prefill on a T4 (vs 0.3 s here).
+            return self._partials_fp32(x, eid, kslots)
+        mode = SCALES_PLANE if grouped else SCALES_WORD
         if self.shared_in:
             # Same rotation for every (slot, projection): one activation row per token. Any expert id selects
             # the (identical) signs, so the first T slot ids serve as the per-row ids.
@@ -185,6 +182,14 @@ class _SwiGLUStack:
         gu = tq1_rows_q8(q_in, self.packed_gu, self.scales_gu, eid, self.inter, 2, xdiv)
         q_mid = swiglu_rotate_quant(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
         return tq1_rows_q8(q_mid, self.packed_d, self.scales_d, eid, self.hidden, 1)
+
+    def _partials_fp32(self, x: torch.Tensor, eid: torch.Tensor, kslots: int) -> torch.Tensor:
+        from q1moe.quant.tq1_triton import rotate_rows, swiglu_rotate, tq1_rows_partials
+
+        xr = rotate_rows(x, eid, self.signs_gu, 2, kslots, self.rot_in, self.bs_in)
+        gu = tq1_rows_partials(xr, self.packed_gu, self.scales_gu, eid, self.inter, 2)
+        h = swiglu_rotate(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
+        return tq1_rows_partials(h, self.packed_d, self.scales_d, eid, self.hidden, 1)
 
 
 class _DenseSwiGLU:
@@ -564,14 +569,7 @@ def _fused_ternary_linear(module: TernaryG128Linear, original: Any, max_tokens: 
     """Forward of a stand-alone TernaryG128Linear (attention projection, lm_head) through the int8 kernels:
     rotate+Q8 then the dp4a GEMV, or the tensor-core grouped kernel (one 'expert') from GROUPED_MIN_ASSIGNMENTS
     rows on. The packed weights are used in place."""
-    from q1moe.quant.tq1_triton import (
-        SCALES_FP16,
-        SCALES_PLANE,
-        grouped_block_n,
-        rotate_quant_rows,
-        tq1_grouped,
-        tq1_rows_q8,
-    )
+    from q1moe.quant.tq1_triton import SCALES_PLANE, grouped_block_n, rotate_quant_rows, tq1_grouped, tq1_rows_q8
 
     dev = module.packed_trits.device
     packed = module.packed_trits.unsqueeze(0)  # [1, N * G, 26]
@@ -589,11 +587,12 @@ def _fused_ternary_linear(module: TernaryG128Linear, original: Any, max_tokens: 
         t = x2.shape[0]
         if t == 0 or t > max_tokens:
             return original(x)
+        if t >= GROUPED_MIN_ASSIGNMENTS and not int8_prefill:
+            return original(x)  # < sm_80: dequantized fp16 GEMM (as with Q1MOE_TQ1_FP32=1), not the fp16 grouped kernel
         eid = zero_eid[:t]
         if t >= GROUPED_MIN_ASSIGNMENTS and grouped_ok:
-            mode = SCALES_PLANE if int8_prefill else SCALES_FP16
-            q = rotate_quant_rows(x2, eid, signs, 1, 1, module.hadamard_rotation, module.block_size, mode)
-            y = tq1_grouped(q, packed, scales, eid, n_out, 1, 1, int8_prefill)
+            q = rotate_quant_rows(x2, eid, signs, 1, 1, module.hadamard_rotation, module.block_size, SCALES_PLANE)
+            y = tq1_grouped(q, packed, scales, eid, n_out, 1, 1, True)
         else:
             q = rotate_quant_rows(x2, eid, signs, 1, 1, module.hadamard_rotation, module.block_size)
             y = tq1_rows_q8(q, packed, scales, eid, n_out, 1, 1)

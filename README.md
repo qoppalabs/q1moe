@@ -47,8 +47,9 @@ zero-computation weights), sign + butterfly-Hadamard rotation fused with Q8 acti
 down matmuls that read the packed trits directly, SwiGLU, the shared expert and one combine kernel. Decode
 multiplies with int8 `dp4a` (raw digits {0,1,2}, the bias removed with the exact integer activation sum, as
 PrismML's PTQ1_0 kernels do; split over K so a single token fills the GPU, autotuned on first load). Prefill (64+
-expert assignments) sorts the assignments by expert on the GPU and runs tensor-core tiles per expert: int8 on
-compute capability 8.0+, fp16 below. When every expert shares one rotation (`ternary.sign_scope: width`) the
+expert assignments) sorts the assignments by expert on the GPU and runs int8 tensor-core tiles per expert on
+compute capability 8.0+; older GPUs (T4) prefill with fp32 activations instead (the fp16 tile variant took ~19 s
+to the first token on a T4, vs 0.3 s). When every expert shares one rotation (`ternary.sign_scope: width`) the
 activations are rotated once per token instead of once per expert slot. `Q1MOE_TQ1_FP32=1` keeps fp32
 activations (exact, slower). RMSNorm, rotary embedding (bit-identical to the HF function) and the q/k/v
 projections (one GEMM) are fused too, and ternary attention / output head (`ternary.quantize_attention`,
