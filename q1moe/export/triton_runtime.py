@@ -24,7 +24,8 @@ import torch.nn.functional as F
 from q1moe.quant.ternary_g128 import TernaryG128Linear
 
 _PROJS = ("gate_proj", "up_proj", "down_proj")
-FUSED_MAX_TOKENS = 512  # longer prefills: the eager path's tensor-core GEMMs amortize the unpacking
+FUSED_MAX_TOKENS = 4096  # prefill runs as expert-grouped tensor-core tiles; longer prompts use the eager path
+GROUPED_MIN_ASSIGNMENTS = 64  # (token, slot) assignments from which a call takes the grouped prefill kernels
 # Q8 activations + int8 dot (dp4a) for the ternary matmuls; Q1MOE_TQ1_FP32=1 keeps fp32 activations (exact
 # reference for parity checks, slower).
 INT8_ACTIVATIONS = os.environ.get("Q1MOE_TQ1_FP32") != "1"
@@ -76,6 +77,7 @@ class _SwiGLUStack:
     bs_mid: int
     shared_in: bool = False  # one sign vector for every expert and gate/up: rotate x once per token
     signs_in: Optional[torch.Tensor] = None  # [E, 1, hidden] contiguous gate signs (shared_in)
+    prefill_int8: bool = True  # int8 tensor-core prefill (compute capability 8.0+); fp16 dot otherwise
 
     @classmethod
     def build(cls, modules: List[nn.Module]) -> Optional[_SwiGLUStack]:
@@ -136,6 +138,7 @@ class _SwiGLUStack:
             bs_mid=d0.block_size,
             shared_in=shared,
             signs_in=signs_gu[:, :1].contiguous() if shared and signs_gu is not None else None,
+            prefill_int8=packed_gu.device.type != "cuda" or torch.cuda.get_device_capability(packed_gu.device) >= (8, 0),
         )
 
     def partials(self, x: torch.Tensor, eid: torch.Tensor, kslots: int) -> torch.Tensor:
@@ -150,17 +153,35 @@ class _SwiGLUStack:
             h = swiglu_rotate(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
             return tq1_rows_partials(h, self.packed_d, self.scales_d, eid, self.hidden, 1)
 
-        from q1moe.quant.tq1_triton import rotate_quant_rows, swiglu_rotate_quant, tq1_rows_q8
+        from q1moe.quant.tq1_triton import (
+            SCALES_FP16,
+            SCALES_PLANE,
+            SCALES_WORD,
+            expert_tiles,
+            grouped_block_n,
+            rotate_quant_rows,
+            swiglu_rotate_quant,
+            tq1_grouped,
+            tq1_rows_q8,
+        )
 
+        grouped = eid.shape[0] >= GROUPED_MIN_ASSIGNMENTS and grouped_block_n(self.inter) and grouped_block_n(self.hidden)
+        mode = (SCALES_PLANE if self.prefill_int8 else SCALES_FP16) if grouped else SCALES_WORD
         if self.shared_in:
             # Same rotation for every (slot, projection): one activation row per token. Any expert id selects
             # the (identical) signs, so the first T slot ids serve as the per-row ids.
             t = x.shape[0]
-            q_in = rotate_quant_rows(x, eid[:t], self.signs_in, 1, 1, self.rot_in, self.bs_in)
+            q_in = rotate_quant_rows(x, eid[:t], self.signs_in, 1, 1, self.rot_in, self.bs_in, mode)
             xdiv = 2 * kslots
         else:
-            q_in = rotate_quant_rows(x, eid, self.signs_gu, 2, kslots, self.rot_in, self.bs_in)
+            q_in = rotate_quant_rows(x, eid, self.signs_gu, 2, kslots, self.rot_in, self.bs_in, mode)
             xdiv = 1
+        if grouped:
+            # Prefill: assignments sorted by expert, each expert's weights streamed once per row tile.
+            sched = expert_tiles(eid, self.packed_gu.shape[0])
+            gu = tq1_grouped(q_in, self.packed_gu, self.scales_gu, eid, self.inter, 2, xdiv, self.prefill_int8, sched)
+            q_mid = swiglu_rotate_quant(gu, eid, self.signs_d, self.rot_mid, self.bs_mid, mode)
+            return tq1_grouped(q_mid, self.packed_d, self.scales_d, eid, self.hidden, 1, 1, self.prefill_int8, sched)
         gu = tq1_rows_q8(q_in, self.packed_gu, self.scales_gu, eid, self.inter, 2, xdiv)
         q_mid = swiglu_rotate_quant(gu, eid, self.signs_d, self.rot_mid, self.bs_mid)
         return tq1_rows_q8(q_mid, self.packed_d, self.scales_d, eid, self.hidden, 1)
@@ -269,7 +290,7 @@ class FusedMoERuntime:
     def forward(self, block: nn.Module, x_flat: torch.Tensor):
         """Same math as the eager Q1MoESparseBlock.forward (router, zero/copy/constant, TC-MoE, shared expert)."""
         from q1moe.export.fused_kernels import moe_combine, moe_route
-        from q1moe.models.tc_router import RouterOutput
+        from q1moe.models.tc_router import ODP_PROTECT_TOP_FRACTION, RouterOutput
 
         gate = block.gate
         t, k = x_flat.shape[0], gate.top_k
@@ -285,10 +306,6 @@ class FusedMoERuntime:
         odp = block.odp_threshold if gate.num_zero_experts > 0 else 0.0
         z = torch.addmm(self.route_b, x_flat.float(), self.route_w_t)
 
-        router_out = None
-        if odp > 0.0 and t > 1:
-            # Multi-token ODP protects the highest-entropy tokens of the batch: route with the PyTorch router.
-            router_out = gate(x_flat, prev_router_logits=prev, odp_threshold=odp, token_mask=getattr(tracker, "token_mask", None))
         logits, tidx, tw, eid, w, cx, cv, sg = moe_route(
             z,
             num_choices=gate.total_choices,
@@ -301,25 +318,24 @@ class FusedMoERuntime:
             n_const=0 if self.const_vecs is None else self.const_vecs.shape[0],
             norm_topk=gate.norm_topk_prob,
             odp_threshold=odp,
+            protect_top_fraction=ODP_PROTECT_TOP_FRACTION,
             has_sg=self.has_sg,
             prev=prev.float().expand(t, -1).contiguous() if has_res else None,  # eager broadcasts too
             res_w=self.res_w if has_res else None,
             beta=gate.gate_res_beta if has_res else None,
-            topk_in=(router_out.topk_indices, router_out.topk_probs) if router_out is not None else None,
         )
-        if router_out is None:
-            nan = self.nan
-            router_out = RouterOutput(
-                logits=logits,
-                probs=nan,
-                topk_probs=tw,
-                topk_indices=tidx,
-                expected_zero_ratio=nan,
-                max_zero_prob=nan,
-                hard_zero_ratio=nan,
-                effective_active_ffn_per_token=nan,
-                load_balance_entropy=nan,
-            )
+        nan = self.nan
+        router_out = RouterOutput(
+            logits=logits,
+            probs=nan,
+            topk_probs=tw,
+            topk_indices=tidx,
+            expected_zero_ratio=nan,
+            max_zero_prob=nan,
+            hard_zero_ratio=nan,
+            effective_active_ffn_per_token=nan,
+            load_balance_entropy=nan,
+        )
         block.last_router_output = router_out
         if tracker is not None:
             tracker.record(block.layer_idx, router_out)
@@ -544,6 +560,75 @@ def install_fused_qkv(model: nn.Module) -> int:
     return count
 
 
+def _fused_ternary_linear(module: TernaryG128Linear, original: Any, max_tokens: int):
+    """Forward of a stand-alone TernaryG128Linear (attention projection, lm_head) through the int8 kernels:
+    rotate+Q8 then the dp4a GEMV, or the tensor-core grouped kernel (one 'expert') from GROUPED_MIN_ASSIGNMENTS
+    rows on. The packed weights are used in place."""
+    from q1moe.quant.tq1_triton import (
+        SCALES_FP16,
+        SCALES_PLANE,
+        grouped_block_n,
+        rotate_quant_rows,
+        tq1_grouped,
+        tq1_rows_q8,
+    )
+
+    dev = module.packed_trits.device
+    packed = module.packed_trits.unsqueeze(0)  # [1, N * G, 26]
+    scales = module.scales.detach().view(1, -1)  # [1, N * G]
+    signs = module.signs.view(1, 1, -1) if module.signs is not None else None
+    n_out = module.out_features
+    zero_eid = torch.zeros(max_tokens, dtype=torch.int32, device=dev)
+    int8_prefill = dev.type != "cuda" or torch.cuda.get_device_capability(dev) >= (8, 0)
+    grouped_ok = grouped_block_n(n_out) > 0
+
+    def forward(x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if args or kwargs or torch.is_grad_enabled() or x.device != dev or module.latent_weight is not None:
+            return original(x, *args, **kwargs)
+        x2 = x.reshape(-1, module.in_features)
+        t = x2.shape[0]
+        if t == 0 or t > max_tokens:
+            return original(x)
+        eid = zero_eid[:t]
+        if t >= GROUPED_MIN_ASSIGNMENTS and grouped_ok:
+            mode = SCALES_PLANE if int8_prefill else SCALES_FP16
+            q = rotate_quant_rows(x2, eid, signs, 1, 1, module.hadamard_rotation, module.block_size, mode)
+            y = tq1_grouped(q, packed, scales, eid, n_out, 1, 1, int8_prefill)
+        else:
+            q = rotate_quant_rows(x2, eid, signs, 1, 1, module.hadamard_rotation, module.block_size)
+            y = tq1_rows_q8(q, packed, scales, eid, n_out, 1, 1)
+        y = y.sum(0).to(x.dtype)
+        if module.bias is not None:
+            y = y + module.bias.to(x.dtype)
+        return y.view(*x.shape[:-1], n_out)
+
+    return forward
+
+
+def install_fused_ternary_linears(model: nn.Module, max_tokens: int = FUSED_MAX_TOKENS, warmup: bool = True) -> int:
+    """Fused int8 forward for every TernaryG128Linear outside the MoE blocks (quantize_attention,
+    quantize_lm_head); the experts and ternary shared experts already run through the stacked kernels."""
+    from q1moe.models.tc_router import Q1MoESparseBlock
+
+    inside = {id(m) for b in model.modules() if isinstance(b, Q1MoESparseBlock) for m in b.modules()}
+    count = 0
+    for module in model.modules():
+        if (
+            not isinstance(module, TernaryG128Linear)
+            or id(module) in inside
+            or getattr(module, "_q1moe_fused_linear", False)
+            or not triton_available(module.packed_trits.device)
+        ):
+            continue
+        module.forward = _fused_ternary_linear(module, module.forward, max_tokens)
+        module._q1moe_fused_linear = True
+        count += 1
+        if warmup and INT8_ACTIVATIONS:
+            with torch.no_grad():  # compile + autotune the decode shape now, never inside CUDA-graph capture
+                module(torch.zeros((1, module.in_features), device=module.packed_trits.device, dtype=module.scales.dtype))
+    return count
+
+
 def install_triton_moe_runtime(model: nn.Module, max_tokens: int = FUSED_MAX_TOKENS, warmup: bool = True) -> int:
     """Attach the fused Triton path to every eligible Q1MoESparseBlock; returns how many blocks use it.
 
@@ -575,6 +660,8 @@ def install_triton_moe_runtime(model: nn.Module, max_tokens: int = FUSED_MAX_TOK
         install_fused_rmsnorm(model)
         install_fused_rope(model)
         install_fused_qkv(model)
+        if INT8_ACTIVATIONS:
+            install_fused_ternary_linears(model, max_tokens, warmup)
         if warmup:
             rt = runtimes[0]
             emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
