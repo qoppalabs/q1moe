@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 from q1moe.config import Q1MoEConfig
-from q1moe.export.gguf_writer import GGML_TYPE_TQ1_G128, GGUFReader
+from q1moe.export.gguf_writer import TERNARY_TYPES, GGUFReader
 from q1moe.models.converter import (
     attach_generation_config,
     build_empty_moe_layer_shell,
@@ -49,6 +49,7 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
     cfg.ternary.hadamard_rotation = hb > 1
     cfg.ternary.seed = int(md.get("q1moe.hadamard_seed", cfg.ternary.seed))
     cfg.ternary.random_signs = bool(md.get("q1moe.random_signs", True))
+    cfg.ternary.sign_scope = str(md.get("q1moe.sign_scope", "tensor"))
     types = list(md.get("q1moe.zero_expert_types", []))
     cfg.moe_pp.num_zero_experts = types.count("zero")
     cfg.moe_pp.num_copy_experts = types.count("copy")
@@ -57,7 +58,7 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
     cfg.tc_moe.enabled = bool(md.get("q1moe.tc_moe_enabled", True))
     # Any layer, not just blk.0 (it may be dense); dense layers are swapped back by match_saved_dense_projections.
     cfg.ternary.quantize_shared_experts = any(
-        meta.ggml_type == GGML_TYPE_TQ1_G128
+        meta.ggml_type in TERNARY_TYPES
         for name, meta in reader.tensors.items()
         if name.endswith(".ffn_gate_shexp.weight")
     )
@@ -150,7 +151,7 @@ def load_q1moe_gguf(
             dense_ids = [int(i) for i in reader.read_tensor(ids_name)] if ids_name in t else []
             for proj, g_n in (("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")):
                 stack = reader.read_tensor(f"{bp}.{g_n}.weight")
-                if t[f"{bp}.{g_n}.weight"].ggml_type == GGML_TYPE_TQ1_G128:
+                if t[f"{bp}.{g_n}.weight"].ggml_type in TERNARY_TYPES:
                     blocks = stack.reshape(n_exp, -1, TQ1_G128_TOTAL_BYTES_PER_GROUP)
                     for e in range(n_exp):
                         if e not in dense_ids:
@@ -177,7 +178,7 @@ def load_q1moe_gguf(
             if f"{bp}.ffn_gate_shexp.weight" in t:
                 for proj, g_n in (("gate_proj", "ffn_gate_shexp"), ("up_proj", "ffn_up_shexp"), ("down_proj", "ffn_down_shexp")):
                     meta = t[f"{bp}.{g_n}.weight"]
-                    if meta.ggml_type == GGML_TYPE_TQ1_G128:
+                    if meta.ggml_type in TERNARY_TYPES:
                         _tq1_into(sd, f"{mp}.shared_expert.{proj}", reader.read_tensor(f"{bp}.{g_n}.weight"))
                     else:
                         sd[f"{mp}.shared_expert.{proj}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
