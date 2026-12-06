@@ -1,0 +1,24 @@
+diff --git a/conversion/base.py b/conversion/base.py
+index d8420eb..967ba06 100644
+--- a/conversion/base.py
++++ b/conversion/base.py
+@@ -740,6 +740,7 @@ class ModelBase:
+         # only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
+         _HADAMARD_ARCHS = {
+             gguf.MODEL_ARCH.LLAMA,
++            gguf.MODEL_ARCH.QWEN2MOE,
+             gguf.MODEL_ARCH.QWEN3,
+             gguf.MODEL_ARCH.QWEN3MOE,
+             gguf.MODEL_ARCH.QWEN35,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4853d18..3a980ee 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2166,6 +2166,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+         // only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
+         switch (arch) {
+             case LLM_ARCH_LLAMA:
++            case LLM_ARCH_QWEN2MOE: // qwen2moe.cpp reaches every weight via build_qkv/build_attn/build_moe_ffn/build_ffn/build_lora_mm
+             case LLM_ARCH_QWEN3:
+             case LLM_ARCH_QWEN3MOE:
+             case LLM_ARCH_QWEN35:
