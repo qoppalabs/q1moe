@@ -237,4 +237,6 @@ def prism_quantize_args(model: nn.Module) -> List[str]:
         if leaf in attn and ".mlp." not in name and attn[leaf] not in kinds:
             kinds.append(attn[leaf])
     folded = r"\.(" + "|".join(kinds) + r")\.weight$"
+    if isinstance(getattr(model, "lm_head", None), TernaryG128Linear):
+        folded = r"(^output\.weight$|" + folded + ")"
     return ["--pure", "--tensor-type", f"{folded}=ptq1_0", "--tensor-type", ".*=f16"]

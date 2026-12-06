@@ -12,6 +12,8 @@ import torch.nn as nn
 from q1moe.config import Q1MoEConfig
 from q1moe.export.gguf_writer import TERNARY_TYPES, GGUFReader
 from q1moe.models.converter import (
+    LM_HEAD_TAG,
+    _empty_ternary,
     attach_generation_config,
     build_empty_moe_layer_shell,
     install_runtime_tracker,
@@ -62,6 +64,11 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
         for name, meta in reader.tensors.items()
         if name.endswith(".ffn_gate_shexp.weight")
     )
+    cfg.ternary.quantize_attention = any(
+        meta.ggml_type in TERNARY_TYPES for name, meta in reader.tensors.items() if ".attn_" in name
+    )
+    out = reader.tensors.get("output.weight")
+    cfg.ternary.quantize_lm_head = out is not None and out.ggml_type in TERNARY_TYPES
     odp = md.get("q1moe.odp_thresholds")
     if odp:
         cfg.mc_moe.layer_odp_thresholds = {str(i): float(v) for i, v in enumerate(odp)}
@@ -120,18 +127,39 @@ def load_q1moe_gguf(
         sd: Dict[str, torch.Tensor] = {}
         sd["model.embed_tokens.weight"] = _f(reader.read_tensor("token_embd.weight"), dtype)
         sd["model.norm.weight"] = _f(reader.read_tensor("output_norm.weight"), dtype)
-        sd["lm_head.weight"] = (
-            _f(reader.read_tensor("output.weight"), dtype)
-            if "output.weight" in t
-            else sd["model.embed_tokens.weight"]
-        )
+        if "output.weight" in t and t["output.weight"].ggml_type in TERNARY_TYPES:
+            head = model.lm_head
+            model.lm_head = _empty_ternary(head.in_features, head.out_features, LM_HEAD_TAG, cfg)
+            _tq1_into(sd, "lm_head", reader.read_tensor("output.weight"))
+        else:
+            sd["lm_head.weight"] = (
+                _f(reader.read_tensor("output.weight"), dtype)
+                if "output.weight" in t
+                else sd["model.embed_tokens.weight"]
+            )
 
         layers = find_decoder_layers(model)
         for l_idx in range(len(layers)):
             lp = f"model.layers.{l_idx}"
             bp = f"blk.{l_idx}"
+            attn = getattr(layers[l_idx], "self_attn", None)
             for hf_n, g_n in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
-                if f"{bp}.{g_n}.weight" in t:
+                meta = t.get(f"{bp}.{g_n}.weight")
+                if meta is not None and meta.ggml_type in TERNARY_TYPES:
+                    proj = getattr(attn, hf_n)
+                    setattr(
+                        attn,
+                        hf_n,
+                        _empty_ternary(
+                            proj.in_features,
+                            proj.out_features,
+                            f"L{l_idx}.attn.{hf_n}",
+                            cfg,
+                            bias=f"{bp}.{g_n}.bias" in t,
+                        ),
+                    )
+                    _tq1_into(sd, f"{lp}.self_attn.{hf_n}", reader.read_tensor(f"{bp}.{g_n}.weight"))
+                elif meta is not None:
                     sd[f"{lp}.self_attn.{hf_n}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
                 if f"{bp}.{g_n}.bias" in t:
                     sd[f"{lp}.self_attn.{hf_n}.bias"] = _f(reader.read_tensor(f"{bp}.{g_n}.bias"), dtype)
