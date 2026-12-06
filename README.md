@@ -57,6 +57,42 @@ power-of-two bucket of filled cache positions (one graph per bucket) instead of 
 penalty, temperature, top-k, top-p) run there; other `generate()` options, or a step that cannot be captured, fall
 back automatically. `--no-cuda-graph` turns it off.
 
+## Run on PrismML llama.cpp (PTQ1_0)
+
+[PrismML's llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) has CPU (x86/ARM), CUDA, Metal, Vulkan and
+SYCL kernels for `PTQ1_0`, which stores exactly our ternary g128 groups (128 trits + one fp16 scale in 28 bytes,
+1.75 bpw) in another byte order. The native GGUF already writes its ternary tensors as `PTQ1_0` (type 143;
+older files used a private id 41, which upstream llama.cpp now uses for `Q1_0`, and still load here).
+
+The fork rotates matmul inputs itself (`prism.hadamard`: the same normalized Sylvester Hadamard, block 128) but
+with one sign vector per input width and the stock architecture graph. So a Prism-targeted model is converted
+with shared signs and without MoE++ zero/copy/constant experts, TC-MoE, gating residuals or router biases, then
+retro-trained as usual (a different model: check `q1moe diagnose` against the default one):
+
+```yaml
+# prism.yaml -> q1moe run-all --config prism.yaml ...
+ternary: {sign_scope: width}
+moe_pp: {num_zero_experts: 0, num_copy_experts: 0, num_constant_experts: 0, gating_residuals: false}
+tc_moe: {enabled: false, target_skip_ratio: 0.0}
+mc_moe: {enabled: false}
+retro_train: {train_router_bias: false}
+auto_feedback: {min_skip_ratio: 0.0}
+```
+
+```bash
+q1moe export-prism --checkpoint checkpoints/qwen15_prism/tuned --out checkpoints/qwen15_prism_hf
+# in a PrismML-Eng/llama.cpp checkout; Qwen1.5-MoE (qwen2moe) first needs:
+#   git apply /path/to/q1moe/cpp/prism_qwen2moe_hadamard.patch
+python convert_hf_to_gguf.py checkpoints/qwen15_prism_hf --outtype f16 --outfile qwen15-f16.gguf
+llama-quantize --pure --tensor-type '\.(ffn_gate_exps|ffn_up_exps|ffn_down_exps)\.weight$=ptq1_0' \
+  --tensor-type '.*=f16' qwen15-f16.gguf qwen15-ptq1_0.gguf PTQ1_0
+```
+
+`export-prism` writes an HF checkpoint of the folded fp16 weights (exactly trits × fp16 scale, so the `PTQ1_0`
+pack is lossless), the tokenizer and the `hadamard_packing.json` manifest the fork's converter reads, refuses
+models it cannot express, and prints the `llama-quantize` line for that model (it adds the shared expert when it
+is ternary). On a mini Qwen2-MoE the fork's CPU build matches the PyTorch logits to KL 9e-8.
+
 ## Diagnose looping or bad replies
 
 ```bash
