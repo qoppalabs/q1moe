@@ -8,7 +8,9 @@ read, so the grid can stay fixed for CUDA-graph capture.
 Wiring: QuantizedStaticCache.update quantizes the step's keys/values at the decoder's device-side write position
 and returns the int8 buffers; an attention function registered in transformers' AttentionInterface recognises int8
 keys and runs the kernel, everything else goes to the model's original attention. Prefill attends to its own exact
-fp16 keys/values (they are written quantized for later steps). Opt-in (Q1MOE_KV_INT8=1): it changes numerics.
+fp16 keys/values (they are written quantized for later steps). A layer's sliding window (passed by its attention
+or set on the module) limits both: decode reads only the last `window` positions, prefill gets the window band on
+its mask (the decoder's 4D mask reaches attention unchanged). Opt-in (Q1MOE_KV_INT8=1): it changes numerics.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ def _kv_decode_kernel(
     acc_ptr,  # out fp32 [H, NSPLIT, D]
     L,
     NSPLIT,
+    WINDOW,  # positions wpos-WINDOW+1 .. wpos are attended (L when the layer has no sliding window)
     scaling,
     q_sh,
     GROUP: tl.constexpr,  # query heads per kv head
@@ -86,8 +89,10 @@ def _kv_decode_kernel(
     hk = (h // GROUP).to(tl.int64)
     d = tl.arange(0, D)
     n = tl.load(wpos_ptr).to(tl.int64) + 1
+    lo = tl.maximum(n - WINDOW, 0)
     start = sp.to(tl.int64) * SPLIT
     end = tl.minimum(start + SPLIT, n)
+    start = tl.maximum(start, lo)
     q = tl.load(q_ptr + h * q_sh + d).to(tl.float32) * scaling
     m_i = tl.full([], float("-inf"), dtype=tl.float32)
     l_i = tl.full([], 0.0, dtype=tl.float32)
@@ -120,7 +125,7 @@ def _kv_combine_kernel(m_ptr, l_ptr, acc_ptr, out_ptr, NSPLIT, out_sh, D: tl.con
     sm = s < NSPLIT
     m = tl.load(m_ptr + h * NSPLIT + s, mask=sm, other=float("-inf"))
     mx = tl.max(m, axis=0)
-    w = tl.where(sm, tl.exp(m - mx), 0.0)  # empty slices have m = -inf -> weight 0 (slice 0 is never empty)
+    w = tl.where(sm, tl.exp(m - mx), 0.0)  # empty slices have m = -inf -> weight 0 (wpos's slice is never empty)
     l = tl.sum(w * tl.load(l_ptr + h * NSPLIT + s, mask=sm, other=0.0), axis=0)
     d = tl.arange(0, D)
     acc = tl.load(acc_ptr + (h * NSPLIT + s)[:, None] * D + d[None, :], mask=sm[:, None], other=0.0)
@@ -189,8 +194,11 @@ def make_quantized_static_cache(config: Any, max_len: int, device: torch.device,
     return _Q8Cache()
 
 
-def kv8_decode_attention(cache, layer_idx: int, query: torch.Tensor, scaling: float) -> torch.Tensor:
-    """query [1, H, 1, D] -> attention output [1, 1, H, D] over cache positions 0 .. wpos."""
+def kv8_decode_attention(
+    cache, layer_idx: int, query: torch.Tensor, scaling: float, sliding_window: Optional[int] = None
+) -> torch.Tensor:
+    """query [1, H, 1, D] -> attention output [1, 1, H, D] over cache positions 0 .. wpos (the last
+    `sliding_window` of them when set)."""
     q = query[0, :, 0, :]  # [H, D]
     if q.stride(1) != 1:
         q = q.contiguous()
@@ -212,6 +220,7 @@ def kv8_decode_attention(cache, layer_idx: int, query: torch.Tensor, scaling: fl
         acc,
         cache.q8_len,
         nsplit,
+        int(sliding_window) if sliding_window else cache.q8_len,
         float(scaling),
         q.stride(0),
         GROUP=heads // cache.q8_kv_heads,
@@ -222,6 +231,18 @@ def kv8_decode_attention(cache, layer_idx: int, query: torch.Tensor, scaling: fl
     out = torch.empty((1, 1, heads, d), device=dev, dtype=query.dtype)
     _kv_combine_kernel[(heads,)](m, l, acc, out, nsplit, d, D=d, NS_PAD=max(2, 1 << (nsplit - 1).bit_length()))
     return out
+
+
+def _window_mask(mask: Optional[torch.Tensor], q_len: int, k_len: int, window: int, device: torch.device) -> torch.Tensor:
+    """`mask` limited to a causal sliding window, for queries and keys both starting at position 0."""
+    i = torch.arange(q_len, device=device)[:, None]
+    j = torch.arange(k_len, device=device)[None, :]
+    band = (j <= i) & (j > i - window)
+    if mask is None:
+        return band[None, None]
+    if mask.dtype == torch.bool:
+        return mask & band
+    return mask.masked_fill(~band, torch.finfo(mask.dtype).min)
 
 
 def install_kv8_attention(model: Any, cache) -> None:
@@ -238,9 +259,14 @@ def install_kv8_attention(model: Any, cache) -> None:
 
     def kv8_attention(module, query, key, value, attention_mask, scaling: Optional[float] = None, **kwargs):
         q8 = getattr(module, "_q1moe_kv8_cache", None)
+        # Mixtral passes its window; Qwen2-MoE sets it on its sliding layers and applies it only through its masks
+        window = kwargs.get("sliding_window") or getattr(module, "sliding_window", None)
         if key.dtype == torch.int8 and q8 is not None and query.shape[0] == 1 and query.shape[2] == 1:
             s = scaling if scaling is not None else query.shape[-1] ** -0.5
-            return kv8_decode_attention(q8, module.layer_idx, query, s), None
+            return kv8_decode_attention(q8, module.layer_idx, query, s, window), None
+        if window and q8 is not None and query.shape[2] == key.shape[2] and query.shape[2] > window:
+            # prefill from an empty cache (positions 0 ..): the decoder's causal mask has no window
+            attention_mask = _window_mask(attention_mask, query.shape[2], key.shape[2], int(window), query.device)
         return fallback(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
 
     AttentionInterface.register(ATTN_NAME, kv8_attention)
