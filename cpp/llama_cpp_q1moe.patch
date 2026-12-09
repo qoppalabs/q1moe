@@ -8,8 +8,10 @@
    Older files used GGML_TYPE_TQ1_G128 = 41, which upstream llama.cpp now assigns to Q1_0:
      typedef struct { ggml_half d; uint8_t qs[26]; } block_tq1_g128;  // 5 trits/byte, LSB-first digits
 
-   Models converted with ternary.sign_scope=width and no MoE++/TC-MoE/gating residuals need none of the
-   steps below: `q1moe export-prism` + prism_qwen2moe_hadamard.patch run them on the fork as-is.
+   Models converted with ternary.sign_scope=width and without mixed-precision experts need none of the steps
+   below: `q1moe export-prism` + prism_qwen2moe_hadamard.patch run them on the fork as-is, and
+   prism_q1moe_moepp.patch adds MoE++ zero/copy/constant experts, TC-MoE, gating residuals and router biases
+   to its qwen2moe graph (skipped slots use ggml_mul_mat_id id -1, which the fork's ggml already defines).
 
 2. (removed: the PTQ1_0 block type replaces block_tq1_g128)
 

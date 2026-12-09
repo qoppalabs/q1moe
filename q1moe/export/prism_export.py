@@ -5,9 +5,12 @@ PrismML's fork (github.com/PrismML-Eng/llama.cpp) runs ternary g128 weights stor
 `convert_hf_to_gguf.py` reads that contract from a `hadamard_packing.json` manifest next to an HF checkpoint, and
 `llama-quantize` packs the folded tensors to PTQ1_0 (lossless here: each 128-group is exactly {-s, 0, +s}).
 
-The runtime applies one sign vector per input width and the stock architecture graph, so only models converted
-with `ternary.sign_scope: width` and without MoE++ zero/copy/constant experts, TC-MoE negative choices, gating
-residuals or router biases can be expressed; `prism_compat_problems` lists what blocks a given model.
+The runtime applies one sign vector per input width, so only models converted with `ternary.sign_scope: width`
+and without mixed-precision experts can be expressed. MoE++ zero/copy/constant experts, TC-MoE negative choices,
+gating residuals and router biases need the qwen2moe graph from cpp/prism_q1moe_moepp.patch (router tensors
+`q1moe_*` + `q1moe.*` metadata; skipped slots never run an expert); the stock graph runs models without them.
+Online dynamic pruning (mc_moe ODP thresholds) is not applied there. `prism_compat_problems` lists what blocks a
+given model.
 """
 
 from __future__ import annotations
@@ -27,7 +30,9 @@ from q1moe.quant.ternary_g128 import TernaryG128Linear
 MANIFEST_NAME = "hadamard_packing.json"
 TRANSFORM_NAME = "normalized-signed-sylvester-walsh-hadamard"
 SUPPORTED_MODEL_TYPES = ("qwen2_moe", "qwen3_moe")  # HF naming: mlp.gate / mlp.experts.{e}.* / mlp.shared_expert.*
+Q1MOE_ROUTER_MODEL_TYPES = ("qwen2_moe",)  # archs whose graph cpp/prism_q1moe_moepp.patch extends
 _PROJS = ("gate_proj", "up_proj", "down_proj")
+_ZC_ORDER = {"zero": 0, "copy": 1, "constant": 2}  # the patched graph expects zero..., copy..., constant...
 
 
 def _blocks(model: nn.Module) -> Dict[str, Q1MoESparseBlock]:
@@ -38,25 +43,53 @@ def _ternary(model: nn.Module) -> Dict[str, TernaryG128Linear]:
     return {name: mod for name, mod in model.named_modules() if isinstance(mod, TernaryG128Linear)}
 
 
+def _has_gate_res(b: Q1MoESparseBlock) -> bool:
+    g = b.gate
+    return g.gate_res_proj is not None and (g.gate_res_beta is None or bool(g.gate_res_beta.detach().ne(0).any()))
+
+
+def _q1moe_router(model: nn.Module) -> Optional[Dict[str, object]]:
+    """The `q1moe` HF-config entry for a router beyond the stock graph (None: the stock graph runs it)."""
+    blocks = list(_blocks(model).values())
+    if not any(
+        b.gate.num_zero_experts or b.gate.tc_enabled or _has_gate_res(b) or bool(b.gate.bias.detach().ne(0).any())
+        for b in blocks
+    ):
+        return None
+    return {"zero_expert_types": list(blocks[0].zero_expert_types), "tc_moe_enabled": bool(blocks[0].gate.tc_enabled)}
+
+
 def prism_compat_problems(model: nn.Module) -> List[str]:
-    """Why this model cannot run on PrismML llama.cpp as-is (empty list = exportable)."""
+    """Why this model cannot run on PrismML llama.cpp (empty list = exportable). MoE++ zero/copy/constant experts,
+    TC-MoE, gating residuals and router biases need cpp/prism_q1moe_moepp.patch (qwen2moe only)."""
     problems: List[str] = []
     model_type = str(getattr(getattr(model, "config", None), "model_type", ""))
     if model_type not in SUPPORTED_MODEL_TYPES:
         problems.append(f"model_type {model_type!r} is not one of {SUPPORTED_MODEL_TYPES}")
+    router_ext = model_type in Q1MOE_ROUTER_MODEL_TYPES
     blocks = _blocks(model)
     if not blocks:
         problems.append("no converted MoE blocks")
+    first = next(iter(blocks.values()), None)
+    ref_types = list(first.zero_expert_types) if first is not None else []
+    ref_tc = bool(first.gate.tc_enabled) if first is not None else False
     for name, b in blocks.items():
         g = b.gate
-        if g.num_zero_experts:
-            problems.append(f"{name}: {g.num_zero_experts} MoE++ zero/copy/constant experts (set moe_pp counts to 0)")
-        if g.tc_enabled:
-            problems.append(f"{name}: TC-MoE negative choices (set tc_moe.enabled: false)")
-        if g.gate_res_proj is not None and (g.gate_res_beta is None or bool(g.gate_res_beta.detach().ne(0).any())):
-            problems.append(f"{name}: gating residuals (set moe_pp.gating_residuals: false)")
-        if bool(g.bias.detach().ne(0).any()):
-            problems.append(f"{name}: non-zero router bias (set retro_train.train_router_bias: false)")
+        if router_ext:
+            types = list(b.zero_expert_types)
+            if types != sorted(types, key=lambda t: _ZC_ORDER.get(t, -1)) or any(t not in _ZC_ORDER for t in types):
+                problems.append(f"{name}: zero-computation experts {types} are not ordered zero, copy, constant")
+            if types != ref_types or bool(g.tc_enabled) != ref_tc:
+                problems.append(f"{name}: router layout differs from the first MoE block")
+        else:
+            if g.num_zero_experts:
+                problems.append(f"{name}: {g.num_zero_experts} MoE++ zero/copy/constant experts (set moe_pp counts to 0)")
+            if g.tc_enabled:
+                problems.append(f"{name}: TC-MoE negative choices (set tc_moe.enabled: false)")
+            if _has_gate_res(b):
+                problems.append(f"{name}: gating residuals (set moe_pp.gating_residuals: false)")
+            if bool(g.bias.detach().ne(0).any()):
+                problems.append(f"{name}: non-zero router bias (set retro_train.train_router_bias: false)")
         for e, exp in enumerate(b.experts):
             if not all(isinstance(getattr(exp, p, None), TernaryG128Linear) for p in _PROJS):
                 problems.append(f"{name}.experts.{e}: not ternary (mixed precision; set mc_moe.enabled: false)")
@@ -149,6 +182,7 @@ def export_prism_hf(
 
     blocks = _blocks(model)
     ternary = _ternary(model)
+    router = _q1moe_router(model)
     skip_prefixes = tuple(f"{name}." for name in list(blocks) + list(ternary))
     tied = bool(getattr(model.config, "tie_word_embeddings", False))
     writer = _ShardWriter(out, max_shard_bytes)
@@ -166,8 +200,23 @@ def export_prism_hf(
                 writer.add(f"{name}.weight", _folded(m))
                 records.append(f"{name}.weight")
         for prefix, b in blocks.items():
-            n_ffn = b.gate.num_ffn_experts
-            writer.add(f"{prefix}.gate.weight", b.gate.weight[:n_ffn].float())
+            g = b.gate
+            if router is None:
+                writer.add(f"{prefix}.gate.weight", g.weight[: g.num_ffn_experts].float())
+            else:
+                # every choice: +experts, -experts (TC-MoE), zero..., copy..., constant...
+                writer.add(f"{prefix}.gate.weight", g.weight.float())
+                if bool(g.bias.detach().ne(0).any()):
+                    writer.add(f"{prefix}.gate.bias", g.bias.float())
+                if _has_gate_res(b):
+                    writer.add(f"{prefix}.q1moe_gate_res.weight", g.gate_res_proj.weight.float())
+                    writer.add(f"{prefix}.q1moe_gate_res_beta.weight", g.gate_res_beta.float().reshape(1))
+                consts = [z for z, t in zip(b.zero_experts, b.zero_expert_types) if t == "constant"]
+                if consts:
+                    writer.add(f"{prefix}.q1moe_const_proj.weight", torch.cat([c.proj.weight.float() for c in consts]))
+                    writer.add(f"{prefix}.q1moe_const_proj.bias", torch.cat([c.proj.bias.float() for c in consts]))
+                    # [hidden, n_const]: the runtime multiplies it with the per-expert weights of v
+                    writer.add(f"{prefix}.q1moe_const_vec.weight", torch.stack([c.const_vec.float() for c in consts], 1))
             for e, exp in enumerate(b.experts):
                 for p in _PROJS:
                     writer.add(f"{prefix}.experts.{e}.{p}.weight", _folded(getattr(exp, p)))
@@ -210,6 +259,8 @@ def export_prism_hf(
     hf_config = copy.deepcopy(model.config)
     if not getattr(hf_config, "architectures", None):  # converters dispatch on it; from_pretrained sets it
         hf_config.architectures = [type(model).__name__]
+    if router is not None:
+        hf_config.q1moe = router  # the patched converter writes it as q1moe.* GGUF metadata
     hf_config.save_pretrained(out)
     source = tokenizer_source or cfg.base_model_id
     from transformers import AutoTokenizer, GenerationConfig
@@ -237,4 +288,6 @@ def prism_quantize_args(model: nn.Module) -> List[str]:
         if leaf in attn and ".mlp." not in name and attn[leaf] not in kinds:
             kinds.append(attn[leaf])
     folded = r"\.(" + "|".join(kinds) + r")\.weight$"
+    if isinstance(getattr(model, "lm_head", None), TernaryG128Linear):
+        folded = r"(^output\.weight$|" + folded + ")"
     return ["--pure", "--tensor-type", f"{folded}=ptq1_0", "--tensor-type", ".*=f16"]

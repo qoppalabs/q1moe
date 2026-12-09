@@ -383,14 +383,19 @@ def export_q1moe_to_gguf(
         )
     if hasattr(inner, "norm"):
         writer.add_tensor("output_norm.weight", tuple(inner.norm.weight.shape), GGML_TYPE_F32, _tensor_to_f32_bytes(inner.norm.weight))
-    if hasattr(model, "lm_head"):
-        w_out = model.lm_head.weight
+    head = getattr(model, "lm_head", None)
+    if isinstance(head, TernaryG128Linear) and mode == "q1moe_native":
         writer.add_tensor(
             "output.weight",
-            tuple(w_out.shape),
-            GGML_TYPE_F16,
-            lambda w=w_out: _tensor_to_f16_bytes(w),
-            nbytes=w_out.numel() * 2,
+            (head.out_features, head.in_features),
+            GGML_TYPE_TQ1_G128,
+            lambda p=head: _ptq1_layer_bytes(p),
+            nbytes=head.num_groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
+        )
+    elif head is not None:
+        shape = (head.out_features, head.in_features)
+        writer.add_tensor(
+            "output.weight", shape, GGML_TYPE_F16, lambda p=head: _linear_to_f16_bytes(p), nbytes=shape[0] * shape[1] * 2
         )
 
     # Export per-layer tensors
@@ -399,17 +404,26 @@ def export_q1moe_to_gguf(
         if attn is not None:
             for hf_name, gguf_name in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
                 proj = getattr(attn, hf_name, None)
-                if isinstance(proj, TernaryG128Linear):
+                if isinstance(proj, TernaryG128Linear) and mode == "q1moe_native":
+                    # Ternary attention stays 1.75 bpw (PTQ1_0); stock_compat unrotates it to F16.
+                    writer.add_tensor(
+                        f"blk.{l_idx}.{gguf_name}.weight",
+                        (proj.out_features, proj.in_features),
+                        GGML_TYPE_TQ1_G128,
+                        lambda p=proj: _ptq1_layer_bytes(p),
+                        nbytes=proj.num_groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
+                    )
+                elif isinstance(proj, (TernaryG128Linear, torch.nn.Linear)):
                     shape = (proj.out_features, proj.in_features)
-                    raw = lambda p=proj: _unrotate_ternary_to_f16_bytes(p)  # noqa: E731
-                elif isinstance(proj, torch.nn.Linear):
-                    shape = tuple(proj.weight.shape)
-                    raw = lambda p=proj: _tensor_to_f16_bytes(p.weight)  # noqa: E731
+                    writer.add_tensor(
+                        f"blk.{l_idx}.{gguf_name}.weight",
+                        shape,
+                        GGML_TYPE_F16,
+                        lambda p=proj: _linear_to_f16_bytes(p),
+                        nbytes=shape[0] * shape[1] * 2,
+                    )
                 else:
                     continue
-                writer.add_tensor(
-                    f"blk.{l_idx}.{gguf_name}.weight", shape, GGML_TYPE_F16, raw, nbytes=shape[0] * shape[1] * 2
-                )
                 if proj.bias is not None:
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_name}.bias",

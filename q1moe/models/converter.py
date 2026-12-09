@@ -491,6 +491,21 @@ def format_compression_summary(stats: Dict[str, Any], gguf_bytes: Optional[int] 
     return "\n".join(lines)
 
 
+LM_HEAD_TAG = "lm_head"
+
+
+def _quantize_lm_head(model: nn.Module, cfg: Q1MoEConfig) -> None:
+    """Ternary output head (untied heads only: a tied head shares its matrix with the embedding table)."""
+    head = getattr(model, "lm_head", None)
+    if not isinstance(head, nn.Linear):
+        return
+    if getattr(getattr(model, "config", None), "tie_word_embeddings", False):
+        warnings.warn("quantize_lm_head skipped: the output head is tied to the token embeddings.", stacklevel=2)
+        cfg.ternary.quantize_lm_head = False
+        return
+    model.lm_head = TernaryG128Linear.from_linear(head, cfg.ternary, LM_HEAD_TAG)
+
+
 def _quantize_attention(layer: nn.Module, layer_idx: int, cfg: Q1MoEConfig) -> None:
     attn = getattr(layer, "self_attn", None)
     for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
@@ -551,6 +566,8 @@ def convert_moe_model(
     if cfg.ternary.quantize_attention:
         for layer_idx, layer in enumerate(find_decoder_layers(model)):
             _quantize_attention(layer, layer_idx, cfg)
+    if cfg.ternary.quantize_lm_head:
+        _quantize_lm_head(model, cfg)
 
     install_runtime_tracker(model, blocks)
     stats = model_storage_stats(model)
@@ -748,6 +765,10 @@ def load_converted_q1moe_checkpoint(
                             bias=proj.bias is not None,
                         ),
                     )
+
+    head = getattr(model, "lm_head", None)
+    if "lm_head.packed_trits" in state_dict and isinstance(head, nn.Linear):
+        model.lm_head = _empty_ternary(head.in_features, head.out_features, LM_HEAD_TAG, cfg)
 
     match_saved_dense_projections(model, state_dict.keys())
     model.load_state_dict(state_dict, strict=True, assign=True)
@@ -1047,6 +1068,8 @@ def stream_convert_hf_checkpoint(
                 attention_mask=torch.cat(all_masks, dim=0),
             )
 
+        if cfg.ternary.quantize_lm_head:
+            _quantize_lm_head(model, cfg)  # after the teacher cache: its logits use the full-precision head
         install_runtime_tracker(model, streamed_blocks)
         stats = model_storage_stats(model)
         out_path = save_converted_q1moe_checkpoint(model, cfg, output_dir, hf_config=hf_cfg)

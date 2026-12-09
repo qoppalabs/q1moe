@@ -72,7 +72,7 @@ def _load_backend(name: str, hf_model: str, checkpoint: Optional[str], gguf: Opt
             from q1moe.export.triton_runtime import install_triton_moe_runtime, triton_available
 
             if not triton_available(dev):
-                raise RuntimeError(f"backend '{name}' needs a CUDA device with Triton installed")
+                raise RuntimeError(f"backend '{name}' needs a CUDA GPU with compute capability 7.0+ (not e.g. a P100) and Triton installed")
             if install_triton_moe_runtime(model) == 0:
                 raise RuntimeError(f"backend '{name}': no MoE layer is eligible for the fused kernels")
         if name == "graph":

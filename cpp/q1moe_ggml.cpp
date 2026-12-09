@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define Q1MOE_AVX2 1
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -14,17 +20,56 @@
 namespace {
 
 int8_t g_tq1_lut[243][5];
+// 8-byte rows (5 values + 3 zeros) so a block decodes with overlapping 8-byte copies at stride 5.
+int8_t g_tq1_lut8[256][8];   // trits -1, 0, +1
+uint8_t g_tq1_lut8u[256][8]; // raw digits 0, 1, 2 (trit + 1), for the int8 dot
 std::once_flag g_lut_init_flag;
 
 void init_tq1_lut() {
+    std::memset(g_tq1_lut8, 0, sizeof(g_tq1_lut8));
+    std::memset(g_tq1_lut8u, 0, sizeof(g_tq1_lut8u));
     for (int code = 0; code < 243; ++code) {
         int v = code;
         for (int i = 0; i < 5; ++i) {
             g_tq1_lut[code][i] = static_cast<int8_t>((v % 3) - 1);
+            g_tq1_lut8[code][i] = static_cast<int8_t>((v % 3) - 1);
+            g_tq1_lut8u[code][i] = static_cast<uint8_t>(v % 3);
             v /= 3;
         }
     }
 }
+
+// Q1MOE_CPP_INT8=1: Q8 activations + an int8 dot (as PrismML's PTQ1_0 kernels); default keeps fp32 activations.
+bool use_int8_dot() {
+    static const bool on = [] {
+        const char* e = std::getenv("Q1MOE_CPP_INT8");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+template <typename T>
+inline void decode_block(const uint8_t* qs, const T (&lut)[256][8], T* out /* >= 136 */) {
+    for (int p = 0; p < 26; ++p) {
+        std::memcpy(out + 5 * p, lut[qs[p]], 8);
+    }
+}
+
+#ifdef Q1MOE_AVX2
+inline float hsum_ps(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+inline int hsum_epi32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return _mm_cvtsi128_si32(s);
+}
+#endif
 
 inline void ensure_lut() {
     std::call_once(g_lut_init_flag, init_tq1_lut);
@@ -304,6 +349,17 @@ float q1moe_vec_dot_tq1_g128_f32(int n, const block_tq1_g128* vx, const float* y
         float block_acc = 0.0f;
 
         if (valid == QK_TQ1_G128) {
+#ifdef Q1MOE_AVX2
+            alignas(32) int8_t t[136];
+            decode_block(qs, g_tq1_lut8, t);
+            __m256 acc = _mm256_setzero_ps();
+            for (int i = 0; i < QK_TQ1_G128; i += 8) {
+                const __m256i w32 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t + i)));
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(w32), _mm256_loadu_ps(yb + i), acc);
+            }
+            sumf += d * hsum_ps(acc);
+            continue;
+#endif
             for (int p = 0; p < 25; ++p) {
                 const int8_t* lut = g_tq1_lut[qs[p]];
                 const float* yp = yb + p * 5;
@@ -349,6 +405,58 @@ void q1moe_gemv_tq1_g128(
     float* out
 ) {
     const int blocks_per_row = (in_features + QK_TQ1_G128 - 1) / QK_TQ1_G128;
+    if (use_int8_dot()) {
+        ensure_lut();
+        // Q8 per 128-block (zero past in_features): q = round(x / d_a), isum = sum(q). The weights are read as
+        // raw digits u in {0,1,2}: sum((u - 1) * q) = sum(u * q) - isum, exact in int32.
+        std::vector<int8_t> q8(static_cast<size_t>(blocks_per_row) * QK_TQ1_G128 + 32, 0);
+        std::vector<float> da(blocks_per_row);
+        std::vector<int> isum(blocks_per_row);
+        for (int b = 0; b < blocks_per_row; ++b) {
+            const int base = b * QK_TQ1_G128;
+            const int valid = std::min(QK_TQ1_G128, in_features - base);
+            float amax = 0.0f;
+            for (int i = 0; i < valid; ++i) amax = std::max(amax, std::fabs(x_rot[base + i]));
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            int s = 0;
+            for (int i = 0; i < valid; ++i) {
+                const int q = static_cast<int>(std::lround(x_rot[base + i] * inv));
+                q8[base + i] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+                s += q8[base + i];
+            }
+            da[b] = amax / 127.0f;
+            isum[b] = s;
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out_features >= 256)
+#endif
+        for (int row = 0; row < out_features; ++row) {
+            const block_tq1_g128* wr = weight + static_cast<size_t>(row) * blocks_per_row;
+            float acc = 0.0f;
+            alignas(32) uint8_t u[136];
+            for (int b = 0; b < blocks_per_row; ++b) {
+                decode_block(wr[b].qs, g_tq1_lut8u, u);
+                const int8_t* qb = q8.data() + b * QK_TQ1_G128;
+                int dot = 0;
+#ifdef Q1MOE_AVX2
+                const __m256i ones = _mm256_set1_epi16(1);
+                __m256i s = _mm256_setzero_si256();
+                for (int i = 0; i < QK_TQ1_G128; i += 32) {
+                    const __m256i p16 = _mm256_maddubs_epi16(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u + i)),
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qb + i)));
+                    s = _mm256_add_epi32(s, _mm256_madd_epi16(p16, ones));
+                }
+                dot = hsum_epi32(s);
+#else
+                for (int i = 0; i < QK_TQ1_G128; ++i) dot += static_cast<int>(u[i]) * qb[i];
+#endif
+                acc += q1moe_fp16_to_fp32(wr[b].d) * da[b] * static_cast<float>(dot - isum[b]);
+            }
+            out[row] = acc + (bias != nullptr ? bias[row] : 0.0f);
+        }
+        return;
+    }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (out_features >= 256)
 #endif

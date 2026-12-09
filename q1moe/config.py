@@ -25,6 +25,7 @@ class TernaryG128Config:
     alt_iters: int = 4
     quantize_shared_experts: bool = False
     quantize_attention: bool = False
+    quantize_lm_head: bool = False  # ternary output head (largest dense read at batch 1 after experts)
     ste_mode: bool = False
 
 

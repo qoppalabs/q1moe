@@ -235,6 +235,7 @@ def _cmd_export_prism(args: argparse.Namespace) -> int:
     from q1moe.export.prism_export import export_prism_hf, prism_quantize_args
     from q1moe.models.converter import load_converted_q1moe_checkpoint
 
+    import json
     import shlex
 
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device="cpu")
@@ -245,6 +246,8 @@ def _cmd_export_prism(args: argparse.Namespace) -> int:
     print(f"  llama-quantize {quant} model-f16.gguf model-ptq1_0.gguf PTQ1_0")
     if getattr(model.config, "model_type", "") == "qwen2_moe":
         print("  (qwen2moe needs cpp/prism_qwen2moe_hadamard.patch applied to that llama.cpp first)")
+    if "q1moe" in json.loads((out / "config.json").read_text(encoding="utf-8")):
+        print("  (MoE++/TC-MoE/gating-residual router: also apply cpp/prism_q1moe_moepp.patch; ODP is not applied there)")
     return 0
 
 
