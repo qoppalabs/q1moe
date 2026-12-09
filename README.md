@@ -82,12 +82,21 @@ SYCL kernels for `PTQ1_0`, which stores exactly our ternary g128 groups (128 tri
 older files used a private id 41, which upstream llama.cpp now uses for `Q1_0`, and still load here).
 
 The fork rotates matmul inputs itself (`prism.hadamard`: the same normalized Sylvester Hadamard, block 128) but
-with one sign vector per input width and the stock architecture graph. So a Prism-targeted model is converted
-with shared signs and without MoE++ zero/copy/constant experts, TC-MoE, gating residuals or router biases, then
-retro-trained as usual (a different model: check `q1moe diagnose` against the default one):
+with one sign vector per input width, so a Prism-targeted model is converted with shared signs and without
+mixed-precision experts. Its stock graph has no MoE++ zero/copy/constant experts, TC-MoE, gating residuals or
+router biases; [`cpp/prism_q1moe_moepp.patch`](cpp/prism_q1moe_moepp.patch) adds them to the `qwen2moe` graph
+(router `(2×)E + Z` wide, a slot that picks a zero-computation expert is skipped in the expert matmuls: ggml
+`mul_mat_id` id −1; CUDA/ROCm/MUSA have no skip ids yet, so there that slot runs an unused expert with weight 0).
+Two presets, each retro-trained as usual (different models: check `q1moe diagnose` against the default one):
 
 ```yaml
-# prism.yaml -> q1moe run-all --config prism.yaml ...
+# q1moe_prism.yaml (q1moe router; needs prism_q1moe_moepp.patch) -> q1moe run-all --config q1moe_prism.yaml ...
+ternary: {sign_scope: width}
+mc_moe: {enabled: false}   # also disables ODP, which the patched graph does not apply
+```
+
+```yaml
+# prism.yaml (stock PrismML graph)
 ternary: {sign_scope: width}
 moe_pp: {num_zero_experts: 0, num_copy_experts: 0, num_constant_experts: 0, gating_residuals: false}
 tc_moe: {enabled: false, target_skip_ratio: 0.0}
@@ -100,6 +109,7 @@ auto_feedback: {min_skip_ratio: 0.0}
 q1moe export-prism --checkpoint checkpoints/qwen15_prism/tuned --out checkpoints/qwen15_prism_hf
 # in a PrismML-Eng/llama.cpp checkout; Qwen1.5-MoE (qwen2moe) first needs:
 #   git apply /path/to/q1moe/cpp/prism_qwen2moe_hadamard.patch
+#   git apply /path/to/q1moe/cpp/prism_q1moe_moepp.patch   # q1moe_prism preset
 python convert_hf_to_gguf.py checkpoints/qwen15_prism_hf --outtype f16 --outfile qwen15-f16.gguf
 llama-quantize --pure --tensor-type '\.(ffn_gate_exps|ffn_up_exps|ffn_down_exps)\.weight$=ptq1_0' \
   --tensor-type '.*=f16' qwen15-f16.gguf qwen15-ptq1_0.gguf PTQ1_0
@@ -108,7 +118,10 @@ llama-quantize --pure --tensor-type '\.(ffn_gate_exps|ffn_up_exps|ffn_down_exps)
 `export-prism` writes an HF checkpoint of the folded fp16 weights (exactly trits × fp16 scale, so the `PTQ1_0`
 pack is lossless), the tokenizer and the `hadamard_packing.json` manifest the fork's converter reads, refuses
 models it cannot express, and prints the `llama-quantize` line for that model (it adds the shared expert when it
-is ternary). On a mini Qwen2-MoE the fork's CPU build matches the PyTorch logits to KL 9e-8.
+is ternary). With the q1moe router it also writes the full router, `q1moe_*` tensors (kept F32) and a `q1moe`
+config entry that the patched converter turns into `q1moe.*` GGUF metadata. On a mini Qwen2-MoE the fork's CPU
+build matches the PyTorch logits to KL 9e-8 (stock router) and 1.3e-7 (MoE++ + TC-MoE + gating residuals + router
+bias, with skipped slots; the weight-0 fallback gives the same logits).
 
 ## Diagnose looping or bad replies
 
