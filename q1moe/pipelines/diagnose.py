@@ -36,7 +36,7 @@ def _load_backend(name: str, hf_model: str, checkpoint: Optional[str], gguf: Opt
         if gguf:
             from q1moe.export.gguf_loader import load_q1moe_gguf
 
-            model, _ = load_q1moe_gguf(gguf, device="cpu", hf_config=hf_model, dtype=torch.float32)
+            model, _ = load_q1moe_gguf(gguf, device="cpu", hf_config=hf_model, dtype=torch.float32, cpp=True)
         else:
             from q1moe.models.converter import load_converted_q1moe_checkpoint
 

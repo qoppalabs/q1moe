@@ -27,6 +27,8 @@ class TernaryG128Config:
     quantize_attention: bool = False
     quantize_lm_head: bool = False  # ternary output head (largest dense read at batch 1 after experts)
     ste_mode: bool = False
+    routed_width: Optional[int] = None  # keep the strongest SwiGLU channels per routed expert
+    q4_dense: bool = False  # Q4_0 embeddings, dense attention and output head in native GGUF
 
 
 @dataclass

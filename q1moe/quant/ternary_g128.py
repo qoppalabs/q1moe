@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -265,6 +266,18 @@ class TernaryG128Linear(nn.Module):
             w_rot = w.float()
 
         pad = module.padded_in_features - module.in_features
+        if (
+            os.getenv("Q1MOE_CPP_QUANT") == "1" and device.type == "cpu" and pad == 0
+            and cfg.group_size == 128 and cfg.grid_steps == 15 and cfg.alt_iters == 4
+            and act_sq_diag is None and linear.bias is None and not cfg.ste_mode
+        ):
+            from q1moe.export.ctypes_bridge import cpp_pack_g128
+
+            packed, scales = cpp_pack_g128(w_rot)
+            module.packed_trits.copy_(packed)
+            with torch.no_grad():
+                module.scales.copy_(scales)
+            return module
         h_rot = _rotated_act_diag_approx(act_sq_diag, module.padded_in_features, block_size, device)
         trits, scales_fp16 = quantize_ternary_g128(
             w_rot,

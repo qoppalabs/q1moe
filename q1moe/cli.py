@@ -407,15 +407,25 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
 
 
 def _load_gguf_for_inference(args: argparse.Namespace):
+    import torch
     from transformers import AutoTokenizer
 
     from q1moe.device import resolve_device
     from q1moe.export.gguf_loader import load_q1moe_gguf
 
-    dev = resolve_device(args.device)
+    cpp = getattr(args, "cpp", False)
+    dev = resolve_device("cpu" if cpp and args.device == "auto" else args.device)
+    if cpp and dev.type != "cpu":
+        raise ValueError("--cpp requires --device cpu or auto.")
     print(f"[q1moe] Loading {args.gguf} on {dev} ...", flush=True)
-    model, cfg = load_q1moe_gguf(args.gguf, device=dev, hf_config=args.hf_model)
-    if not getattr(args, "no_fused", False):
+    model, cfg = load_q1moe_gguf(
+        args.gguf, device=dev, hf_config=args.hf_model, dtype=torch.float32 if cpp else None, cpp=cpp
+    )
+    if cpp:
+        from q1moe.export.ctypes_bridge import install_cpp_moe_runtime
+
+        print(f"[q1moe] C++ CPU kernels on {install_cpp_moe_runtime(model)} MoE layer(s)", flush=True)
+    elif not getattr(args, "no_fused", False):
         from q1moe.export.triton_runtime import install_triton_moe_runtime, triton_available
 
         if triton_available(dev):
@@ -679,6 +689,7 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=helptxt)
         p.add_argument("--gguf", required=True, help="Path to the q1moe_native .gguf")
+        p.add_argument("--cpp", action="store_true", help="Use the C++ CPU MoE runtime (requires CMake and C++17)")
         p.add_argument("--device", default="auto", help="auto, cuda, or cpu")
         p.add_argument("--hf-model", default=None, help="Config/tokenizer source (default: base model id in the GGUF)")
         p.add_argument("--max-new-tokens", type=int, default=256)

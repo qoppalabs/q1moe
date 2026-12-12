@@ -257,6 +257,8 @@ def export_prism_hf(
     (out / MANIFEST_NAME).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
 
     hf_config = copy.deepcopy(model.config)
+    if cfg.ternary.routed_width is not None:
+        hf_config.moe_intermediate_size = cfg.ternary.routed_width
     if not getattr(hf_config, "architectures", None):  # converters dispatch on it; from_pretrained sets it
         hf_config.architectures = [type(model).__name__]
     if router is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -376,6 +377,10 @@ class AutoFeedbackPipeline:
             ) or ev.mean_zero_ratio > best.mean_zero_ratio + 0.03
         if best.sla_passed:
             return False
+        # Even if both cycles miss the PPL/KL limits, keep usable generation over a lower KL.
+        gen_ok, best_gen_ok = ev.gen_sla_passed, best.gen_sla_passed
+        if gen_ok is not None and best_gen_ok is not None and gen_ok != best_gen_ok:
+            return gen_ok
         # Neither meets the full SLA (often only the skip floor): a cycle within the accuracy limits beats one
         # outside them, else lower KL. Plain lowest-KL once picked PPL +48% over +14% on Qwen1.5-MoE.
         ev_ok, best_ok = self._accuracy_ok(ev), self._accuracy_ok(best)
@@ -509,6 +514,12 @@ class AutoFeedbackPipeline:
 
         assert best_eval is not None
         self._restore_mutable_state(best_state)
+        if best_eval.gen_sla_passed is False:
+            warnings.warn(
+                f"Selected cycle {best_eval.cycle} failed held-out generation checks. "
+                "Review the cycle metrics for repetition and EOS regressions before using this checkpoint.",
+                stacklevel=2,
+            )
 
         return AutoFeedbackReport(
             baseline_ppl=cache.baseline_ppl,

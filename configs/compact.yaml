@@ -1,0 +1,13 @@
+ternary:
+  routed_width: 1024
+  sign_scope: width
+  quantize_shared_experts: true
+  q4_dense: true
+moe_pp:
+  num_zero_experts: 0
+  num_copy_experts: 0
+  num_constant_experts: 0
+  gating_residuals: false
+tc_moe: {enabled: false, target_skip_ratio: 0.0}
+mc_moe: {enabled: false}
+auto_feedback: {min_skip_ratio: 0.0}
