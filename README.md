@@ -197,8 +197,12 @@ Each cycle records `failed_checks` with the missed limits. Zero empty or looping
 coincide with a low EOS rate, high KL or factual errors.
 Auto-Feedback prefers cycles that pass these checks even if all cycles miss the PPL or KL targets. If every
 cycle fails generation, it warns and prefers fewer empty replies, then fewer failed prompts, then the smallest worst repetition ratio
-relative to the two caps. Ties use the sum of those ratios, then PPL and KL. With skipping disabled,
-training resumes from the best cycle after a generation regression. A selected cycle can still fail.
+relative to the two caps. Ties use the sum of those ratios, then PPL and KL. A selected cycle can still fail.
+
+With skipping disabled and validation enabled, training tracks a separate recovery checkpoint.
+Among cycles with no empty or looping replies, it prefers those within the PPL budget, then lower KL.
+If generation regresses, the next cycle starts from those weights. This keeps progress after a missed
+EOS without changing the export checks. The cycle log names the starting cycle.
 
 ## Quickstart (GPU / TPU / NixOS)
 
@@ -210,6 +214,7 @@ On Kaggle, enable **GPU T4 x2** and **Internet**. Import one notebook per sessio
 - [Q1MoE retraining](notebooks/q1moe_kaggle.ipynb) defaults to the experimental `compact` preset.
   In a fresh session it adds 112 short conversations from [SmolTalk](https://huggingface.co/datasets/HuggingFaceTB/smoltalk)
   to the 32 built-ins. Each of up to four cycles uses 64 two-chat updates and scores the other 16 chats for model selection.
+  `--training-seed 42` fixes the training shuffle across fresh and cached conversions. CUDA results can still vary.
   Validation guides checkpoint selection. Use independent prompts before judging baseline quality.
   For unpublished changes, attach this checkout at `/kaggle/input/q1moe` or import the bundled
   `checkpoints/q1moe_kaggle_ready.ipynb` if available. Training uses one GPU. On T4 the speed table

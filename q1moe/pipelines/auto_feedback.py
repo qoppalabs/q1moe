@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import warnings
 from dataclasses import asdict, dataclass, field
@@ -434,6 +435,19 @@ class AutoFeedbackPipeline:
             return (ev.val_ppl, ev.mean_kl_div) < (best.val_ppl, best.mean_kl_div)
         return ev.mean_kl_div < best.mean_kl_div
 
+    def _prefer_for_recovery(self, ev: CycleEvaluation, current: CycleEvaluation | None) -> bool:
+        """For further distillation, prefer teacher fidelity once validation PPL is in budget."""
+        cfg = self.cfg.auto_feedback
+        if not cfg.validation_samples or ev.gen_failed_prompts != 0:
+            return False
+        if not math.isfinite(ev.val_ppl) or not math.isfinite(ev.mean_kl_div):
+            return False
+
+        def rank(candidate: CycleEvaluation) -> tuple[bool, float, float]:
+            return (candidate.ppl_delta_pct > cfg.max_ppl_delta_pct, candidate.mean_kl_div, candidate.val_ppl)
+
+        return current is None or rank(ev) < rank(current)
+
     def run(
         self,
         cache: TeacherDistillationCache,
@@ -450,6 +464,8 @@ class AutoFeedbackPipeline:
         cycles: list[CycleEvaluation] = []
         best_state: dict[str, torch.Tensor] = {}
         best_eval: CycleEvaluation | None = None
+        recovery_state: dict[str, torch.Tensor] = {}
+        recovery_eval: CycleEvaluation | None = None
         finished = False
         if resume and checkpoint is not None:
             device = next(self.model.parameters()).device
@@ -458,6 +474,11 @@ class AutoFeedbackPipeline:
             cycles = [CycleEvaluation(**cycle) for cycle in state["cycles"]]
             best_eval = cycles[state["best_cycle"]]
             best_state = {name: tensor.clone() for name, tensor in state["best_state"].items()}
+            if state.get("recovery_cycle") is not None:
+                recovery_eval = cycles[state["recovery_cycle"]]
+                recovery_state = best_state if recovery_eval is best_eval else {
+                    name: tensor.clone() for name, tensor in state["recovery_state"].items()
+                }
             per_layer_targets = state["per_layer_targets"]
             steps_per_cycle = state["steps_per_cycle"]
             finished = state["finished"]
@@ -506,12 +527,20 @@ class AutoFeedbackPipeline:
 
                 lr_scale = 1.0
                 if not can_skip:
+                    assert best_eval is not None
+                    if self._prefer_for_recovery(prev, recovery_eval):
+                        recovery_eval = prev
+                        recovery_state = best_state if prev is best_eval else self._snapshot_mutable_state()
                     # Each train() starts a new cosine schedule. Reduce its peak after the first pass.
                     lr_scale = 0.5 ** (c_idx - 1)
-                    action = f"distill_no_skip_lr_x{lr_scale:g}"
-                    if best_eval is not None and best_eval.cycle != prev.cycle and prev.gen_sla_passed is False:
-                        self._restore_mutable_state(best_state)
-                        action += f"_from_cycle_{best_eval.cycle}"
+                    parent = prev
+                    if prev.gen_sla_passed is False:
+                        # Missing EOS at the token budget can coexist with a large KL improvement.
+                        # A later looping cycle should roll back to that progress, not the initial model.
+                        parent = recovery_eval or best_eval
+                        if parent is not prev:
+                            self._restore_mutable_state(recovery_state if recovery_eval else best_state)
+                    action = f"distill_no_skip_lr_x{lr_scale:g}_from_cycle_{parent.cycle}"
                 elif accuracy_violated:
                     per_layer_targets = [max(0.05, t - af_cfg.skip_step_down) for t in per_layer_targets]
                     self.cfg.retro_train.kd_weight = min(2.0, self.cfg.retro_train.kd_weight * 1.25)
@@ -578,6 +607,8 @@ class AutoFeedbackPipeline:
                     cycles=[asdict(cycle) for cycle in cycles],
                     best_cycle=best_eval.cycle,
                     best_state=best_state,
+                    recovery_cycle=recovery_eval.cycle if recovery_eval else None,
+                    recovery_state=recovery_state if recovery_eval is not best_eval else None,
                     per_layer_targets=per_layer_targets,
                     steps_per_cycle=steps_per_cycle,
                     finished=finished,

@@ -383,6 +383,12 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
     model = model.to(target_dev)
     cfg.auto_feedback.gen_eval_max_new_tokens = args.gen_eval_tokens
     af = AutoFeedbackPipeline(model, cfg, tokenizer=_gen_eval_tokenizer(args.model, args.gen_eval_tokens))
+    if args.training_seed is not None:
+        import torch
+
+        # Conversion and checkpoint loading consume different amounts of random state.
+        torch.manual_seed(args.training_seed)
+        print(f"[q1moe] Training seed={args.training_seed}", flush=True)
     af_report = af.run(cache=cache, steps_per_cycle=args.steps_per_cycle)
     af_report.save_json(tuned_dir / "auto_feedback_report.json")
     save_converted_q1moe_checkpoint(model, cfg, tuned_dir)
@@ -680,6 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_all.add_argument("--cycles", type=int, default=3)
     p_all.add_argument("--steps-per-cycle", type=int, default=25)
+    p_all.add_argument("--training-seed", type=int, help="Seed PyTorch immediately before Auto-Feedback")
     p_all.add_argument("--mode", choices=["q1moe_native", "stock_compat"], default="q1moe_native")
     p_all.add_argument("--calib-jsonl", default=None, help=CALIB_JSONL_HELP)
     p_all.add_argument("--gen-eval-tokens", type=int, default=64, help=GEN_EVAL_HELP)
