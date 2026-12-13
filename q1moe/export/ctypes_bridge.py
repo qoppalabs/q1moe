@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 from pathlib import Path
 from dataclasses import dataclass
@@ -67,6 +68,14 @@ def load_q1moe_cpp_lib() -> ctypes.CDLL:
 
     lib.q1moe_dequantize_row_tq1_g128.argtypes = [c_void_p, c_f32_p, ctypes.c_int]
     lib.q1moe_dequantize_row_tq1_g128.restype = None
+    lib.q1moe_quantize_row_tq1_g128.argtypes = [c_void_p, c_void_p, ctypes.c_int]
+    lib.q1moe_quantize_row_tq1_g128.restype = None
+    lib.q1moe_repack_q2.argtypes = [c_void_p, c_void_p, ctypes.c_int]
+    lib.q1moe_repack_q2.restype = None
+    lib.q1moe_from_ptq1.argtypes = [c_void_p, c_void_p, ctypes.c_int]
+    lib.q1moe_from_ptq1.restype = None
+    lib.q1moe_gemv_q4.argtypes = [ctypes.c_int, ctypes.c_int, c_void_p, c_void_p, c_void_p, c_void_p]
+    lib.q1moe_gemv_q4.restype = None
 
     lib.q1moe_gemv_tq1_g128.argtypes = [ctypes.c_int, ctypes.c_int, c_void_p, c_f32_p, c_f32_p, c_f32_p]
     lib.q1moe_gemv_tq1_g128.restype = None
@@ -74,7 +83,7 @@ def load_q1moe_cpp_lib() -> ctypes.CDLL:
     c_int, c_float = ctypes.c_int, ctypes.c_float
     lib.q1moe_moe_forward_f32.argtypes = [
         c_int, c_int, c_int, c_int, c_int, c_int,  # n_tokens .. norm_topk_prob
-        c_int, c_i32_p, c_int, c_int,  # num_zero_experts, zero_types, tc_enabled, merge_opposite_signs
+        c_int, c_i32_p, c_int, c_int,  # num_zero_experts, zero_types, tc_enabled, dispatch_flags
         c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_f32_p, c_float,  # x, router w/b, prev logits, gate residual
         c_float, c_float,  # odp_threshold, odp_protect_quantile
         c_void_p, c_void_p, c_void_p, c_f32_p, c_f32_p, c_f32_p, c_int, c_int,  # TQ1 experts, signs, blocks
@@ -89,6 +98,18 @@ def load_q1moe_cpp_lib() -> ctypes.CDLL:
 
     _LIB_INSTANCE = lib
     return lib
+
+
+def cpp_pack_g128(weight: "torch.Tensor") -> Tuple["torch.Tensor", "torch.Tensor"]:
+    """Quantize aligned rotated rows in one native call, without full-size grid-search temporaries."""
+    import torch
+
+    if weight.device.type != "cpu" or weight.shape[-1] % 128 or weight.numel() >= 2**31 - 128:
+        raise ValueError("Expected a CPU matrix of aligned g128 rows fitting a signed int.")
+    src = weight.detach().float().contiguous()
+    blocks = torch.empty((src.numel() // 128, 28), dtype=torch.uint8)
+    load_q1moe_cpp_lib().q1moe_quantize_row_tq1_g128(src.data_ptr(), blocks.data_ptr(), src.numel())
+    return blocks[:, 2:], blocks[:, :2].view(torch.float16)
 
 
 def cpp_fwht(x: "torch.Tensor", signs: Optional["torch.Tensor"] = None, block_size: int = 128) -> "torch.Tensor":
@@ -196,6 +217,7 @@ class CppMoEPack:
     sh_signs: Dict[str, Optional["np.ndarray"]]
     sh_dense_w: Dict[str, Optional["np.ndarray"]]
     sh_gate_inp: Optional["np.ndarray"]
+    packed_q2: bool = False
 
 
 def _f32(t: Optional["torch.Tensor"]) -> Optional["np.ndarray"]:
@@ -372,7 +394,7 @@ def cpp_moe_layer_forward(
         router.num_zero_experts,
         i32p(pk.z_types),
         1 if router.tc_enabled else 0,
-        1 if block.merge_opposite_signs else 0,
+        int(block.merge_opposite_signs) | (int(pk.packed_q2) << 1),
         f32p(x_flat),
         f32p(pk.router_w),
         f32p(pk.router_b),
@@ -420,10 +442,42 @@ def cpp_moe_layer_forward(
     return out, torch.from_numpy(out_r_np), int(skipped_c.value)
 
 
+def _repack_q2(pack: CppMoEPack) -> None:
+    import numpy as np
+
+    lib = load_q1moe_cpp_lib()
+    for weights in (pack.tq1, pack.sh_tq1):
+        for name, src in weights.items():
+            if src is not None:
+                dst = np.empty((len(src), 34), dtype=np.uint8)
+                lib.q1moe_repack_q2(src.ctypes.data, dst.ctypes.data, len(src))
+                weights[name] = dst
+    pack.packed_q2 = True
+
+
+def _install_q4_gemv(lin: "torch.nn.Linear", packed: "np.ndarray") -> None:
+    import torch
+
+    lib = load_q1moe_cpp_lib()
+    original = lin.forward
+
+    def forward(x):
+        if torch.is_grad_enabled() or x.numel() != lin.in_features or x.device.type != "cpu":
+            return original(x)
+        src = x.float().contiguous()
+        out = torch.empty((*x.shape[:-1], lin.out_features), dtype=torch.float32)
+        bias = lin.bias.float().contiguous() if lin.bias is not None else None
+        lib.q1moe_gemv_q4(lin.out_features, lin.in_features, packed.ctypes.data, src.data_ptr(),
+                          bias.data_ptr() if bias is not None else None, out.data_ptr())
+        return out.to(x.dtype)
+
+    lin.forward = forward
+
+
 def install_cpp_moe_runtime(model: "torch.nn.Module") -> int:
     """Route every Q1MoESparseBlock of a CPU eval model through the C++ kernel (weights are packed once).
 
-    The rest of the model (attention, norms, embeddings) stays in PyTorch. Returns the number of blocks.
+    Q1MOE_CPP_INT8=1 repacks TQ1 and enables Q4_0 GEMV on single-token projections. Returns the block count.
     """
     import types
 
@@ -446,6 +500,10 @@ def install_cpp_moe_runtime(model: "torch.nn.Module") -> int:
     for mod in model.modules():
         if isinstance(mod, Q1MoESparseBlock):
             mod._q1moe_cpp_pack = prepare_cpp_moe_block(mod)
+            if os.getenv("Q1MOE_CPP_INT8") == "1":
+                _repack_q2(mod._q1moe_cpp_pack)
             mod.forward = types.MethodType(_cpp_forward, mod)
             n += 1
+        elif hasattr(mod, "_q1moe_q4_blocks") and os.getenv("Q1MOE_CPP_INT8") == "1":
+            _install_q4_gemv(mod, mod._q1moe_q4_blocks)
     return n

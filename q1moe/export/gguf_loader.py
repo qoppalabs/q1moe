@@ -10,8 +10,10 @@ import torch
 import torch.nn as nn
 
 from q1moe.config import Q1MoEConfig
-from q1moe.export.gguf_writer import TERNARY_TYPES, GGUFReader
+from q1moe.export.gguf_writer import DENSE_FFN_PROJECTIONS, GGML_TYPE_Q4_0, TERNARY_TYPES, GGUFReader
 from q1moe.models.converter import (
+    LM_HEAD_TAG,
+    _empty_ternary,
     attach_generation_config,
     build_empty_moe_layer_shell,
     install_runtime_tracker,
@@ -50,6 +52,8 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
     cfg.ternary.seed = int(md.get("q1moe.hadamard_seed", cfg.ternary.seed))
     cfg.ternary.random_signs = bool(md.get("q1moe.random_signs", True))
     cfg.ternary.sign_scope = str(md.get("q1moe.sign_scope", "tensor"))
+    cfg.ternary.routed_width = md.get("q1moe.routed_width")
+    cfg.ternary.q4_dense = reader.tensors["token_embd.weight"].ggml_type == GGML_TYPE_Q4_0
     types = list(md.get("q1moe.zero_expert_types", []))
     cfg.moe_pp.num_zero_experts = types.count("zero")
     cfg.moe_pp.num_copy_experts = types.count("copy")
@@ -62,6 +66,11 @@ def config_from_gguf(reader: GGUFReader) -> Q1MoEConfig:
         for name, meta in reader.tensors.items()
         if name.endswith(".ffn_gate_shexp.weight")
     )
+    cfg.ternary.quantize_attention = any(
+        meta.ggml_type in TERNARY_TYPES for name, meta in reader.tensors.items() if ".attn_" in name
+    )
+    out = reader.tensors.get("output.weight")
+    cfg.ternary.quantize_lm_head = out is not None and out.ggml_type in TERNARY_TYPES
     odp = md.get("q1moe.odp_thresholds")
     if odp:
         cfg.mc_moe.layer_odp_thresholds = {str(i): float(v) for i, v in enumerate(odp)}
@@ -73,6 +82,8 @@ def load_q1moe_gguf(
     device: Union[str, torch.device] = "cpu",
     hf_config: Optional[Any] = None,
     dtype: Optional[torch.dtype] = None,
+    *,
+    cpp: bool = False,
 ) -> Tuple[nn.Module, Q1MoEConfig]:
     """Reconstruct a runnable Q1MoE model from a q1moe_native GGUF.
 
@@ -84,7 +95,7 @@ def load_q1moe_gguf(
 
     from q1moe.device import resolve_device
 
-    reader = GGUFReader(gguf_path)
+    reader = GGUFReader(gguf_path, cpp=cpp)
     try:
         if reader.metadata.get("q1moe.export_mode") != "q1moe_native":
             raise ValueError(
@@ -104,8 +115,10 @@ def load_q1moe_gguf(
 
         with init_empty_weights():
             model = AutoModelForCausalLM.from_config(hf_cfg)
+        model._q1moe_base_bytes = 2 * sum(p.numel() for p in model.parameters())
 
         specs = inspect_moe_model(model)
+        moe_attrs = {spec.layer_idx: spec.moe_attr_name for spec in specs}
         moe_blocks = []
         # Older GGUFs lack this key and fall back to what the HF config implies.
         norm_topk = reader.metadata.get("q1moe.norm_topk_prob")
@@ -120,25 +133,55 @@ def load_q1moe_gguf(
         sd: Dict[str, torch.Tensor] = {}
         sd["model.embed_tokens.weight"] = _f(reader.read_tensor("token_embd.weight"), dtype)
         sd["model.norm.weight"] = _f(reader.read_tensor("output_norm.weight"), dtype)
-        sd["lm_head.weight"] = (
-            _f(reader.read_tensor("output.weight"), dtype)
-            if "output.weight" in t
-            else sd["model.embed_tokens.weight"]
-        )
+        if "output.weight" in t and t["output.weight"].ggml_type in TERNARY_TYPES:
+            head = model.lm_head
+            model.lm_head = _empty_ternary(head.in_features, head.out_features, LM_HEAD_TAG, cfg)
+            _tq1_into(sd, "lm_head", reader.read_tensor("output.weight"))
+        else:
+            if cpp and "output.weight" in t and t["output.weight"].ggml_type == GGML_TYPE_Q4_0:
+                model.lm_head._q1moe_q4_blocks = reader.q4_blocks("output.weight").copy()
+            sd["lm_head.weight"] = (
+                _f(reader.read_tensor("output.weight"), dtype)
+                if "output.weight" in t
+                else sd["model.embed_tokens.weight"]
+            )
 
         layers = find_decoder_layers(model)
         for l_idx in range(len(layers)):
             lp = f"model.layers.{l_idx}"
             bp = f"blk.{l_idx}"
+            attn = getattr(layers[l_idx], "self_attn", None)
             for hf_n, g_n in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
-                if f"{bp}.{g_n}.weight" in t:
+                meta = t.get(f"{bp}.{g_n}.weight")
+                if meta is not None and meta.ggml_type in TERNARY_TYPES:
+                    proj = getattr(attn, hf_n)
+                    setattr(
+                        attn,
+                        hf_n,
+                        _empty_ternary(
+                            proj.in_features,
+                            proj.out_features,
+                            f"L{l_idx}.attn.{hf_n}",
+                            cfg,
+                            bias=f"{bp}.{g_n}.bias" in t,
+                        ),
+                    )
+                    _tq1_into(sd, f"{lp}.self_attn.{hf_n}", reader.read_tensor(f"{bp}.{g_n}.weight"))
+                elif meta is not None:
+                    if cpp and meta.ggml_type == GGML_TYPE_Q4_0:
+                        getattr(attn, hf_n)._q1moe_q4_blocks = reader.q4_blocks(f"{bp}.{g_n}.weight").copy()
                     sd[f"{lp}.self_attn.{hf_n}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
                 if f"{bp}.{g_n}.bias" in t:
                     sd[f"{lp}.self_attn.{hf_n}.bias"] = _f(reader.read_tensor(f"{bp}.{g_n}.bias"), dtype)
             for hf_n, g_n in (("input_layernorm", "attn_norm"), ("post_attention_layernorm", "ffn_norm")):
                 sd[f"{lp}.{hf_n}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
 
-            mp = f"{lp}.mlp"
+            if l_idx not in moe_attrs:
+                for proj, g_n in DENSE_FFN_PROJECTIONS:
+                    sd[f"{lp}.mlp.{proj}.weight"] = _f(reader.read_tensor(f"{bp}.{g_n}.weight"), dtype)
+                continue
+
+            mp = f"{lp}.{moe_attrs[l_idx]}"
             sd[f"{mp}.gate.weight"] = _f(reader.read_tensor(f"{bp}.ffn_gate_inp.weight"), torch.float32)
             sd[f"{mp}.gate.bias"] = _f(reader.read_tensor(f"{bp}.ffn_gate_inp.bias"), torch.float32)
             if f"{bp}.q1moe_gate_res.weight" in t:

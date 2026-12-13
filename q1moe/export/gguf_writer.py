@@ -15,11 +15,13 @@ from q1moe.export.ptq1 import ptq1_to_tq1, tq1_to_ptq1
 from q1moe.models.inspector import find_decoder_layers
 from q1moe.models.tc_router import Q1MoESparseBlock
 from q1moe.quant.hadamard import apply_inverse_orthogonal_rotation
+from q1moe.quant.q4_0 import pack_q4_0, unpack_q4_0
 from q1moe.quant.ternary_g128 import TQ1_G128_TOTAL_BYTES_PER_GROUP, TernaryG128Linear, pack_ternary_layer_bytes
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
 GGUF_DEFAULT_ALIGNMENT = 32
+DENSE_FFN_PROJECTIONS = (("gate_proj", "ffn_gate"), ("up_proj", "ffn_up"), ("down_proj", "ffn_down"))
 
 # GGUF metadata value types
 GGUF_TYPE_UINT32 = 4
@@ -33,6 +35,7 @@ GGUF_TYPE_UINT64 = 10
 # GGML tensor types
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_I32 = 26
 # Ternary g128 (1.75 bpw, 28 bytes / 128 weights) is written as PrismML llama.cpp's PTQ1_0: the same trits and
@@ -191,10 +194,11 @@ class GGUFTensorMeta:
 class GGUFReader:
     """Minimal GGUF v3 parser for verifying exported models."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, cpp: bool = False) -> None:
         import mmap
 
         self.path = Path(path)
+        self.cpp = cpp
         self._fh = open(self.path, "rb")
         raw = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
         self._raw = raw
@@ -236,8 +240,16 @@ class GGUFReader:
         """PyTorch-order shape (reverse of stored ggml dims)."""
         return tuple(int(d) for d in reversed(self.tensors[name].dims_ggml))
 
+    def q4_blocks(self, name: str) -> np.ndarray:
+        meta = self.tensors[name]
+        shape = self.tensor_shape(name)
+        if meta.ggml_type != GGML_TYPE_Q4_0 or shape[-1] % 32:
+            raise ValueError(f"Expected aligned Q4_0 tensor {name}")
+        return np.frombuffer(self._raw, dtype=np.uint8, count=int(np.prod(shape)) // 32 * 18,
+                             offset=self.data_start + meta.offset).reshape(-1, 18)
+
     def read_tensor(self, name: str) -> np.ndarray:
-        """Return tensor data (memory-mapped, zero-copy).
+        """Return tensor data (memory-mapped for dense F32/F16, expanded to F16 for Q4_0).
 
         F32/F16 -> float arrays in PyTorch shape; ternary (PTQ1_0 or legacy TQ1_G128) -> uint8 [groups, 28] TQ1_G128
         blocks (fp16 scale + 26 packed bytes; PTQ1_0 is transcoded, so that one is a copy), groups = numel / 128.
@@ -250,12 +262,20 @@ class GGUFReader:
             return np.frombuffer(self._raw, dtype=np.float32, count=n, offset=off).reshape(shape)
         if meta.ggml_type == GGML_TYPE_F16:
             return np.frombuffer(self._raw, dtype=np.float16, count=n, offset=off).reshape(shape)
+        if meta.ggml_type == GGML_TYPE_Q4_0:
+            return unpack_q4_0(self.q4_blocks(name), shape)
         if meta.ggml_type == GGML_TYPE_I32:
             return np.frombuffer(self._raw, dtype=np.int32, count=n, offset=off).reshape(shape)
         if meta.ggml_type in TERNARY_TYPES:
             groups = n // 128
             flat = np.frombuffer(self._raw, dtype=np.uint8, count=groups * TQ1_G128_TOTAL_BYTES_PER_GROUP, offset=off)
             blocks = flat.reshape(groups, 28)
+            if self.cpp and meta.ggml_type == GGML_TYPE_PTQ1_0:
+                from q1moe.export.ctypes_bridge import load_q1moe_cpp_lib
+
+                result = np.empty_like(blocks)
+                load_q1moe_cpp_lib().q1moe_from_ptq1(blocks.ctypes.data, result.ctypes.data, groups)
+                return result
             return ptq1_to_tq1(blocks) if meta.ggml_type == GGML_TYPE_PTQ1_0 else blocks
         raise ValueError(f"Unsupported ggml type {meta.ggml_type} for tensor {name}")
 
@@ -357,6 +377,8 @@ def export_q1moe_to_gguf(
     # Q1MoE custom metadata for patched llama.cpp
     writer.add_string("q1moe.version", "0.1.0")
     writer.add_string("q1moe.export_mode", mode)
+    if cfg.ternary.routed_width is not None:
+        writer.add_uint32("q1moe.routed_width", first_moe.experts[0].gate_proj.out_features)
     writer.add_uint32("q1moe.hadamard_block_size", cfg.ternary.group_size if cfg.ternary.hadamard_rotation else 1)
     writer.add_uint32("q1moe.hadamard_seed", cfg.ternary.seed & 0xFFFFFFFF)
     writer.add_bool("q1moe.random_signs", cfg.ternary.random_signs)
@@ -370,27 +392,35 @@ def export_q1moe_to_gguf(
     odp_by_layer = {m.layer_idx: m.odp_threshold for m in model.modules() if isinstance(m, Q1MoESparseBlock)}
     writer.add_float32_array("q1moe.odp_thresholds", [odp_by_layer.get(i, 0.0) for i in range(len(layers))])
 
+    def add_dense(name: str, weight: torch.Tensor) -> None:
+        q4 = cfg.ternary.q4_dense and mode == "q1moe_native"
+        encode = pack_q4_0 if q4 else _tensor_to_f16_bytes
+        writer.add_tensor(
+            name, tuple(weight.shape), GGML_TYPE_Q4_0 if q4 else GGML_TYPE_F16,
+            lambda: encode(weight), nbytes=weight.numel() // 32 * 18 if q4 else weight.numel() * 2,
+        )
+
     # Export embeddings & lm_head
     inner = getattr(model, "model", model)
     if hasattr(inner, "embed_tokens"):
-        w_emb = inner.embed_tokens.weight
-        writer.add_tensor(
-            "token_embd.weight",
-            tuple(w_emb.shape),
-            GGML_TYPE_F16,
-            lambda w=w_emb: _tensor_to_f16_bytes(w),
-            nbytes=w_emb.numel() * 2,
-        )
+        add_dense("token_embd.weight", inner.embed_tokens.weight)
     if hasattr(inner, "norm"):
         writer.add_tensor("output_norm.weight", tuple(inner.norm.weight.shape), GGML_TYPE_F32, _tensor_to_f32_bytes(inner.norm.weight))
-    if hasattr(model, "lm_head"):
-        w_out = model.lm_head.weight
+    head = getattr(model, "lm_head", None)
+    if isinstance(head, TernaryG128Linear) and mode == "q1moe_native":
         writer.add_tensor(
             "output.weight",
-            tuple(w_out.shape),
-            GGML_TYPE_F16,
-            lambda w=w_out: _tensor_to_f16_bytes(w),
-            nbytes=w_out.numel() * 2,
+            (head.out_features, head.in_features),
+            GGML_TYPE_TQ1_G128,
+            lambda p=head: _ptq1_layer_bytes(p),
+            nbytes=head.num_groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
+        )
+    elif isinstance(head, torch.nn.Linear):
+        add_dense("output.weight", head.weight)
+    elif head is not None:
+        shape = (head.out_features, head.in_features)
+        writer.add_tensor(
+            "output.weight", shape, GGML_TYPE_F16, lambda p=head: _linear_to_f16_bytes(p), nbytes=shape[0] * shape[1] * 2
         )
 
     # Export per-layer tensors
@@ -399,17 +429,28 @@ def export_q1moe_to_gguf(
         if attn is not None:
             for hf_name, gguf_name in (("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")):
                 proj = getattr(attn, hf_name, None)
-                if isinstance(proj, TernaryG128Linear):
-                    shape = (proj.out_features, proj.in_features)
-                    raw = lambda p=proj: _unrotate_ternary_to_f16_bytes(p)  # noqa: E731
+                if isinstance(proj, TernaryG128Linear) and mode == "q1moe_native":
+                    # Ternary attention stays 1.75 bpw (PTQ1_0); stock_compat unrotates it to F16.
+                    writer.add_tensor(
+                        f"blk.{l_idx}.{gguf_name}.weight",
+                        (proj.out_features, proj.in_features),
+                        GGML_TYPE_TQ1_G128,
+                        lambda p=proj: _ptq1_layer_bytes(p),
+                        nbytes=proj.num_groups * TQ1_G128_TOTAL_BYTES_PER_GROUP,
+                    )
                 elif isinstance(proj, torch.nn.Linear):
-                    shape = tuple(proj.weight.shape)
-                    raw = lambda p=proj: _tensor_to_f16_bytes(p.weight)  # noqa: E731
+                    add_dense(f"blk.{l_idx}.{gguf_name}.weight", proj.weight)
+                elif isinstance(proj, TernaryG128Linear):
+                    shape = (proj.out_features, proj.in_features)
+                    writer.add_tensor(
+                        f"blk.{l_idx}.{gguf_name}.weight",
+                        shape,
+                        GGML_TYPE_F16,
+                        lambda p=proj: _linear_to_f16_bytes(p),
+                        nbytes=shape[0] * shape[1] * 2,
+                    )
                 else:
                     continue
-                writer.add_tensor(
-                    f"blk.{l_idx}.{gguf_name}.weight", shape, GGML_TYPE_F16, raw, nbytes=shape[0] * shape[1] * 2
-                )
                 if proj.bias is not None:
                     writer.add_tensor(
                         f"blk.{l_idx}.{gguf_name}.bias",
@@ -427,8 +468,21 @@ def export_q1moe_to_gguf(
                     _tensor_to_f32_bytes(n_mod.weight),
                 )
 
-        mlp = getattr(layer, "mlp", None)
-        if isinstance(mlp, Q1MoESparseBlock):
+        mlp = next((m for m in layer.children() if isinstance(m, Q1MoESparseBlock)), None)
+        if mlp is None:
+            # Qwen2MoE can interleave ordinary SwiGLU layers with routed layers.
+            for proj_attr, gguf_name in DENSE_FFN_PROJECTIONS:
+                proj = getattr(getattr(layer, "mlp", None), proj_attr, None)
+                if not isinstance(proj, torch.nn.Linear) or proj.bias is not None:
+                    raise ValueError(f"Unsupported dense FFN at layer {l_idx}: expected bias-free {proj_attr}.")
+                writer.add_tensor(
+                    f"blk.{l_idx}.{gguf_name}.weight",
+                    tuple(proj.weight.shape),
+                    GGML_TYPE_F16,
+                    lambda p=proj: _tensor_to_f16_bytes(p.weight),
+                    nbytes=proj.weight.numel() * 2,
+                )
+        else:
             n_ffn = mlp.gate.num_ffn_experts
             if mode == "q1moe_native":
                 writer.add_tensor(

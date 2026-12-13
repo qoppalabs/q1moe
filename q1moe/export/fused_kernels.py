@@ -8,7 +8,7 @@ Imported lazily by q1moe.export.triton_runtime (Triton only ships with CUDA buil
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 import triton
@@ -25,9 +25,7 @@ def _moe_route_kernel(
     beta_ptr,  # fp32 [1] gating-residual scale (HAS_RES)
     ztype_ptr,  # int32 [NZ] zero-computation expert kind: 0 zero, 1 copy, 2 constant
     zcid_ptr,  # int32 [NZ] constant-expert index of each zero-computation expert
-    tin_idx_ptr,  # [T, K] given top-k indices (TOPK_IN)
-    tin_w_ptr,  # [T, K] given top-k weights (TOPK_IN)
-    logits_ptr,  # out fp32 [T, C] (not TOPK_IN)
+    logits_ptr,  # out fp32 [T, C]
     tidx_ptr,  # out int64 [T, K]
     tw_ptr,  # out fp32 [T, K]
     eid_ptr,  # out int32 [T * K] physical FFN expert per slot (0 for non-FFN slots)
@@ -35,6 +33,8 @@ def _moe_route_kernel(
     cx_ptr,  # out fp32 [T] coefficient of x (copy + constant experts)
     cv_ptr,  # out fp32 [T, NCONST] coefficient of each constant vector
     sg_ptr,  # out fp32 [T] sigmoid shared-expert gate
+    ent_ptr,  # out fp32 [T] router entropy (ENT_ONLY)
+    thr_ptr,  # fp32 [1] entropy at or above which a token is not pruned (PROTECT)
     CT,
     odp_threshold,
     C: tl.constexpr,
@@ -52,42 +52,46 @@ def _moe_route_kernel(
     HAS_RES: tl.constexpr,
     DO_ODP: tl.constexpr,
     HAS_SG: tl.constexpr,
-    TOPK_IN: tl.constexpr,
+    ENT_ONLY: tl.constexpr,  # first pass of multi-token ODP: write the router entropy and stop
+    PROTECT: tl.constexpr,  # second pass: tokens with entropy >= thr keep all their slots
 ):
     t = tl.program_id(0).to(tl.int64)
     kk = tl.arange(0, K_PAD)
     km = kk < K
-    if TOPK_IN:
-        topi = tl.load(tin_idx_ptr + t * K + kk, mask=km, other=0).to(tl.int32)
-        topv = tl.load(tin_w_ptr + t * K + kk, mask=km, other=0.0).to(tl.float32)
-    else:
-        c = tl.arange(0, C_PAD)
-        cm = c < C
-        logit = tl.load(z_ptr + t * CT + c, mask=cm, other=float("-inf"))
-        if HAS_RES:
-            pv = tl.load(prev_ptr + t * C + c, mask=cm, other=0.0)
-            wr = tl.load(res_ptr + c[:, None] * C + c[None, :], mask=cm[:, None] & cm[None, :], other=0.0)
-            logit = logit + tl.load(beta_ptr) * tl.sum(wr * pv[None, :], axis=1)
-        tl.store(logits_ptr + t * C + c, logit, mask=cm)
-        ex = tl.exp(logit - tl.max(logit, axis=0))
-        prob = tl.where(cm, ex / tl.sum(ex, axis=0), -1.0)
-        topv = tl.zeros([K_PAD], dtype=tl.float32)
-        topi = tl.zeros([K_PAD], dtype=tl.int32)
-        for k in tl.static_range(K):  # descending; ties go to the lower index
-            pk = tl.max(prob, axis=0)
-            ik = tl.min(tl.where(prob == pk, c, C_PAD), axis=0)
-            topv = tl.where(kk == k, pk, topv)
-            topi = tl.where(kk == k, ik, topi)
-            prob = tl.where(c == ik, -1.0, prob)
-        if NORM:
-            topv = topv / tl.maximum(tl.sum(topv, axis=0), 1e-8)
-        if DO_ODP:  # online_dynamic_pruning for a single token (no entropy protection)
-            rel = topv / tl.maximum(tl.max(topv, axis=0), 1e-8)
-            prune = (rel < odp_threshold) & (kk > 0) & km
-            kept = tl.where(prune, 0.0, topv)
-            scaled = kept * (tl.sum(topv, axis=0) / tl.maximum(tl.sum(kept, axis=0), 1e-8))
-            topv = tl.where(tl.sum(prune.to(tl.int32), axis=0) > 0, scaled, topv)
-            topi = tl.where(prune, OFFZ, topi)
+    c = tl.arange(0, C_PAD)
+    cm = c < C
+    logit = tl.load(z_ptr + t * CT + c, mask=cm, other=float("-inf"))
+    if HAS_RES:
+        pv = tl.load(prev_ptr + t * C + c, mask=cm, other=0.0)
+        wr = tl.load(res_ptr + c[:, None] * C + c[None, :], mask=cm[:, None] & cm[None, :], other=0.0)
+        logit = logit + tl.load(beta_ptr) * tl.sum(wr * pv[None, :], axis=1)
+    ex = tl.exp(logit - tl.max(logit, axis=0))
+    prob = tl.where(cm, ex / tl.sum(ex, axis=0), -1.0)
+    if ENT_ONLY or PROTECT:
+        ent = -tl.sum(tl.where(cm, prob * tl.log(tl.maximum(prob, 1e-8)), 0.0), axis=0)
+    if ENT_ONLY:
+        tl.store(ent_ptr + t, ent)
+        return
+    tl.store(logits_ptr + t * C + c, logit, mask=cm)
+    topv = tl.zeros([K_PAD], dtype=tl.float32)
+    topi = tl.zeros([K_PAD], dtype=tl.int32)
+    for k in tl.static_range(K):  # descending; ties go to the lower index
+        pk = tl.max(prob, axis=0)
+        ik = tl.min(tl.where(prob == pk, c, C_PAD), axis=0)
+        topv = tl.where(kk == k, pk, topv)
+        topi = tl.where(kk == k, ik, topi)
+        prob = tl.where(c == ik, -1.0, prob)
+    if NORM:
+        topv = topv / tl.maximum(tl.sum(topv, axis=0), 1e-8)
+    if DO_ODP:  # online_dynamic_pruning
+        rel = topv / tl.maximum(tl.max(topv, axis=0), 1e-8)
+        prune = (rel < odp_threshold) & (kk > 0) & km
+        if PROTECT:
+            prune = prune & ((tl.zeros([K_PAD], dtype=tl.float32) + ent) < tl.load(thr_ptr))
+        kept = tl.where(prune, 0.0, topv)
+        scaled = kept * (tl.sum(topv, axis=0) / tl.maximum(tl.sum(kept, axis=0), 1e-8))
+        topv = tl.where(tl.sum(prune.to(tl.int32), axis=0) > 0, scaled, topv)
+        topi = tl.where(prune, OFFZ, topi)
     tl.store(tidx_ptr + t * K + kk, topi.to(tl.int64), mask=km)
     tl.store(tw_ptr + t * K + kk, topv, mask=km)
 
@@ -138,16 +142,17 @@ def moe_route(
     n_const: int,
     norm_topk: bool,
     odp_threshold: float = 0.0,
+    protect_top_fraction: float = 0.0,
     has_sg: bool = False,
     prev: Optional[torch.Tensor] = None,
     res_w: Optional[torch.Tensor] = None,
     beta: Optional[torch.Tensor] = None,
-    topk_in: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     """Routing of HeteroTernaryRouter + the dispatch tensors of Q1MoESparseBlock, one program per token.
 
-    z: fp32 [T, CT] = x @ [router; shared gate; constant-expert alphas]^T + bias. With topk_in the top-k comes
-    from the PyTorch router (multi-token ODP ranks tokens against each other) and logits is None.
+    z: fp32 [T, CT] = x @ [router; shared gate; constant-expert alphas]^T + bias. With ODP on several tokens, the
+    tokens whose router entropy is in the top protect_top_fraction of the batch are not pruned (as
+    online_dynamic_pruning): an entropy pass, a GPU quantile, then the routing pass, without a host sync.
     Returns logits, topk_idx (int64), topk_w, eid (int32 [T*K]), w ([T*K]), cx ([T], None without
     zero-computation experts), cv ([T, NC], None without constant experts), sg ([T], None without has_sg).
     """
@@ -156,7 +161,7 @@ def moe_route(
     dev = z.device
     f32 = torch.float32
     nz = int(ztype.numel())
-    logits = None if topk_in is not None else torch.empty((t, num_choices), device=dev, dtype=f32)
+    logits = torch.empty((t, num_choices), device=dev, dtype=f32)
     tidx = torch.empty((t, k), device=dev, dtype=torch.long)
     tw = torch.empty((t, k), device=dev, dtype=f32)
     eid = torch.empty((t * k,), device=dev, dtype=torch.int32)
@@ -167,42 +172,55 @@ def moe_route(
     if t == 0:
         return logits, tidx, tw, eid, w, cx, cv, sg
     has_res = prev is not None
-    _moe_route_kernel[(t,)](
-        z,
-        prev if has_res else z,
-        res_w if has_res else z,
-        beta if has_res else z,
-        ztype,
-        zcid,
-        topk_in[0] if topk_in is not None else tidx,
-        topk_in[1] if topk_in is not None else tw,
-        logits if logits is not None else z,
-        tidx,
-        tw,
-        eid,
-        w,
-        cx if cx is not None else w,
-        cv if cv is not None else w,
-        sg if sg is not None else w,
-        ct,
-        float(odp_threshold),
-        C=num_choices,
-        C_PAD=pow2_ceil(num_choices),
-        K=k,
-        K_PAD=pow2_ceil(k),
-        F=num_ffn,
-        OFFZ=offset_zero,
-        NZ=nz,
-        NCONST=n_const if nz else 0,
-        NC_PAD=pow2_ceil(max(n_const, 1)),
-        ACOL=num_choices + (1 if has_sg else 0),
-        TC=bool(tc),
-        NORM=bool(norm_topk),
-        HAS_RES=has_res,
-        DO_ODP=odp_threshold > 0.0 and nz > 0 and k > 1,
-        HAS_SG=bool(has_sg),
-        TOPK_IN=topk_in is not None,
-    )
+    do_odp = odp_threshold > 0.0 and nz > 0 and k > 1
+    protect = do_odp and t > 1 and protect_top_fraction > 0.0
+
+    def launch(ent, thr, ent_only):
+        _moe_route_kernel[(t,)](
+            z,
+            prev if has_res else z,
+            res_w if has_res else z,
+            beta if has_res else z,
+            ztype,
+            zcid,
+            logits,
+            tidx,
+            tw,
+            eid,
+            w,
+            cx if cx is not None else w,
+            cv if cv is not None else w,
+            sg if sg is not None else w,
+            ent,
+            thr,
+            ct,
+            float(odp_threshold),
+            C=num_choices,
+            C_PAD=pow2_ceil(num_choices),
+            K=k,
+            K_PAD=pow2_ceil(k),
+            F=num_ffn,
+            OFFZ=offset_zero,
+            NZ=nz,
+            NCONST=n_const if nz else 0,
+            NC_PAD=pow2_ceil(max(n_const, 1)),
+            ACOL=num_choices + (1 if has_sg else 0),
+            TC=bool(tc),
+            NORM=bool(norm_topk),
+            HAS_RES=has_res,
+            DO_ODP=do_odp,
+            HAS_SG=bool(has_sg),
+            ENT_ONLY=ent_only,
+            PROTECT=protect and not ent_only,
+        )
+
+    if protect:
+        ent = torch.empty((t,), device=dev, dtype=f32)
+        launch(ent, ent, True)
+        q = max(0.0, min(1.0, 1.0 - protect_top_fraction))
+        launch(ent, torch.quantile(ent, q).reshape(1), False)
+    else:
+        launch(w, w, False)
     return logits, tidx, tw, eid, w, cx, cv, sg
 
 

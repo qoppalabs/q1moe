@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define Q1MOE_AVX2 1
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -14,17 +20,56 @@
 namespace {
 
 int8_t g_tq1_lut[243][5];
+// 8-byte rows (5 values + 3 zeros) so a block decodes with overlapping 8-byte copies at stride 5.
+int8_t g_tq1_lut8[256][8];   // trits -1, 0, +1
+uint8_t g_tq1_lut8u[256][8]; // raw digits 0, 1, 2 (trit + 1), for the int8 dot
 std::once_flag g_lut_init_flag;
 
 void init_tq1_lut() {
+    std::memset(g_tq1_lut8, 0, sizeof(g_tq1_lut8));
+    std::memset(g_tq1_lut8u, 0, sizeof(g_tq1_lut8u));
     for (int code = 0; code < 243; ++code) {
         int v = code;
         for (int i = 0; i < 5; ++i) {
             g_tq1_lut[code][i] = static_cast<int8_t>((v % 3) - 1);
+            g_tq1_lut8[code][i] = static_cast<int8_t>((v % 3) - 1);
+            g_tq1_lut8u[code][i] = static_cast<uint8_t>(v % 3);
             v /= 3;
         }
     }
 }
+
+// Q1MOE_CPP_INT8=1: Q8 activations + an int8 dot (as PrismML's PTQ1_0 kernels); default keeps fp32 activations.
+bool use_int8_dot() {
+    static const bool on = [] {
+        const char* e = std::getenv("Q1MOE_CPP_INT8");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+template <typename T>
+inline void decode_block(const uint8_t* qs, const T (&lut)[256][8], T* out /* >= 136 */) {
+    for (int p = 0; p < 26; ++p) {
+        std::memcpy(out + 5 * p, lut[qs[p]], 8);
+    }
+}
+
+#ifdef Q1MOE_AVX2
+inline float hsum_ps(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+inline int hsum_epi32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return _mm_cvtsi128_si32(s);
+}
+#endif
 
 inline void ensure_lut() {
     std::call_once(g_lut_init_flag, init_tq1_lut);
@@ -193,63 +238,47 @@ void q1moe_quantize_row_tq1_g128(const float* src, block_tq1_g128* dst, int k) {
     const int nb = (k + QK_TQ1_G128 - 1) / QK_TQ1_G128;
     const int powers[5] = {1, 3, 9, 27, 81};
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (nb >= 1024)
+#endif
     for (int b = 0; b < nb; ++b) {
-        float buf[QK_TQ1_G128];
-        int valid = std::min(QK_TQ1_G128, k - b * QK_TQ1_G128);
+        const float* x = src + b * QK_TQ1_G128;
+        const int valid = std::min(QK_TQ1_G128, k - b * QK_TQ1_G128);
+        float mag[QK_TQ1_G128] = {};
         float sum_abs = 0.0f;
-        for (int i = 0; i < QK_TQ1_G128; ++i) {
-            float val = (i < valid) ? src[b * QK_TQ1_G128 + i] : 0.0f;
-            buf[i] = val;
-            sum_abs += std::fabs(val);
+        for (int i = 0; i < valid; ++i) {
+            mag[i] = std::fabs(x[i]);
+            sum_abs += mag[i];
         }
-        float mu = std::max(sum_abs / static_cast<float>(QK_TQ1_G128), 1e-8f);
-        float best_err = 1e30f;
+        const float mu = std::max(sum_abs / QK_TQ1_G128, 1e-8f);
+        float best_gain = -1.0f;
         float best_scale = 0.0f;
-        int8_t best_trits[130];
-        std::memset(best_trits, 0, sizeof(best_trits));
-
-        for (int g = 0; g < 15; ++g) {
-            float gamma = 0.45f + (0.50f * g) / 14.0f;
-            float thresh = gamma * mu;
+        float thresh = 0.0f;
+        // For the least-squares scale, the reduction in SSE is sum(abs(x))^2 / count
+        // on the retained entries. Only materialize trits after the four refinements.
+        for (int step = 0; step < 19; ++step) {
+            thresh = step < 15 ? (0.45f + 0.50f * step / 14) * mu
+                               : (best_scale > 1e-8f ? best_scale : 1.0f) * 0.5f;
             float num = 0.0f;
-            float den = 1e-8f;
-            int8_t cand[128];
-            for (int i = 0; i < 128; ++i) {
-                int8_t t = 0;
-                if (std::fabs(buf[i]) > thresh) {
-                    t = (buf[i] >= 0.0f) ? 1 : -1;
-                }
-                cand[i] = t;
-                num += buf[i] * static_cast<float>(t);
-                den += static_cast<float>(t * t);
+            int count = 0;
+#ifdef _OPENMP
+#pragma omp simd reduction(+:num,count)
+#endif
+            for (int i = 0; i < QK_TQ1_G128; ++i) {
+                const bool keep = mag[i] > thresh;
+                num += keep ? mag[i] : 0.0f;
+                count += keep;
             }
-            float delta = num / den;
-            float err = 0.0f;
-            for (int i = 0; i < 128; ++i) {
-                float diff = buf[i] - delta * static_cast<float>(cand[i]);
-                err += diff * diff;
-            }
-            if (err < best_err) {
-                best_err = err;
-                best_scale = delta;
-                std::memcpy(best_trits, cand, 128);
+            const float scale = num / std::max(count, 1);
+            if (step >= 15 || num * scale > best_gain) {
+                best_gain = num * scale;
+                best_scale = scale;
             }
         }
-
-        for (int it = 0; it < 4; ++it) {
-            float safe_s = (std::fabs(best_scale) > 1e-8f) ? best_scale : 1.0f;
-            float num = 0.0f;
-            float den = 1e-8f;
-            for (int i = 0; i < 128; ++i) {
-                float q = std::round(buf[i] / safe_s);
-                int8_t t = static_cast<int8_t>(std::max(-1.0f, std::min(1.0f, q)));
-                best_trits[i] = t;
-                num += buf[i] * static_cast<float>(t);
-                den += static_cast<float>(t * t);
-            }
-            best_scale = num / den;
+        int8_t best_trits[130] = {};
+        for (int i = 0; i < valid; ++i) {
+            best_trits[i] = mag[i] > thresh ? (x[i] < 0 ? -1 : 1) : 0;
         }
-
         dst[b].d = q1moe_fp32_to_fp16(best_scale);
         for (int p = 0; p < Q1MOE_TQ1_PACKED_BYTES; ++p) {
             int acc = 0;
@@ -304,6 +333,17 @@ float q1moe_vec_dot_tq1_g128_f32(int n, const block_tq1_g128* vx, const float* y
         float block_acc = 0.0f;
 
         if (valid == QK_TQ1_G128) {
+#ifdef Q1MOE_AVX2
+            alignas(32) int8_t t[136];
+            decode_block(qs, g_tq1_lut8, t);
+            __m256 acc = _mm256_setzero_ps();
+            for (int i = 0; i < QK_TQ1_G128; i += 8) {
+                const __m256i w32 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(t + i)));
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(w32), _mm256_loadu_ps(yb + i), acc);
+            }
+            sumf += d * hsum_ps(acc);
+            continue;
+#endif
             for (int p = 0; p < 25; ++p) {
                 const int8_t* lut = g_tq1_lut[qs[p]];
                 const float* yp = yb + p * 5;
@@ -349,6 +389,58 @@ void q1moe_gemv_tq1_g128(
     float* out
 ) {
     const int blocks_per_row = (in_features + QK_TQ1_G128 - 1) / QK_TQ1_G128;
+    if (use_int8_dot()) {
+        ensure_lut();
+        // Q8 per 128-block (zero past in_features): q = round(x / d_a), isum = sum(q). The weights are read as
+        // raw digits u in {0,1,2}: sum((u - 1) * q) = sum(u * q) - isum, exact in int32.
+        std::vector<int8_t> q8(static_cast<size_t>(blocks_per_row) * QK_TQ1_G128 + 32, 0);
+        std::vector<float> da(blocks_per_row);
+        std::vector<int> isum(blocks_per_row);
+        for (int b = 0; b < blocks_per_row; ++b) {
+            const int base = b * QK_TQ1_G128;
+            const int valid = std::min(QK_TQ1_G128, in_features - base);
+            float amax = 0.0f;
+            for (int i = 0; i < valid; ++i) amax = std::max(amax, std::fabs(x_rot[base + i]));
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            int s = 0;
+            for (int i = 0; i < valid; ++i) {
+                const int q = static_cast<int>(std::lround(x_rot[base + i] * inv));
+                q8[base + i] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+                s += q8[base + i];
+            }
+            da[b] = amax / 127.0f;
+            isum[b] = s;
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out_features >= 256)
+#endif
+        for (int row = 0; row < out_features; ++row) {
+            const block_tq1_g128* wr = weight + static_cast<size_t>(row) * blocks_per_row;
+            float acc = 0.0f;
+            alignas(32) uint8_t u[136];
+            for (int b = 0; b < blocks_per_row; ++b) {
+                decode_block(wr[b].qs, g_tq1_lut8u, u);
+                const int8_t* qb = q8.data() + b * QK_TQ1_G128;
+                int dot = 0;
+#ifdef Q1MOE_AVX2
+                const __m256i ones = _mm256_set1_epi16(1);
+                __m256i s = _mm256_setzero_si256();
+                for (int i = 0; i < QK_TQ1_G128; i += 32) {
+                    const __m256i p16 = _mm256_maddubs_epi16(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(u + i)),
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qb + i)));
+                    s = _mm256_add_epi32(s, _mm256_madd_epi16(p16, ones));
+                }
+                dot = hsum_epi32(s);
+#else
+                for (int i = 0; i < QK_TQ1_G128; ++i) dot += static_cast<int>(u[i]) * qb[i];
+#endif
+                acc += q1moe_fp16_to_fp32(wr[b].d) * da[b] * static_cast<float>(dot - isum[b]);
+            }
+            out[row] = acc + (bias != nullptr ? bias[row] : 0.0f);
+        }
+        return;
+    }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (out_features >= 256)
 #endif
@@ -365,9 +457,121 @@ void q1moe_gemv_tq1_g128(
     }
 }
 
+void q1moe_from_ptq1(const uint8_t* src, block_tq1_g128* dst, int blocks) {
+    // PTQ1_0 digits are transposed in runs of 16, 8, then 2 bytes (see ptq1.py).
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t* p = src + static_cast<size_t>(b) * 28;
+        uint8_t u[130];
+        for (int i = 0; i < 26; ++i) {
+            const int start = i < 16 ? i : i < 24 ? 80 + i - 16 : 120 + i - 24;
+            const int step = i < 16 ? 16 : i < 24 ? 8 : 2;
+            uint8_t v = p[i];
+            for (int j = 0; j < (i < 24 ? 5 : 4); ++j) {
+                u[start + step * j] = (v * 3) >> 8;
+                v *= 3;
+            }
+        }
+        u[128] = u[129] = 1;
+        for (int i = 0; i < 26; ++i) {
+            const auto t = u + i * 5;
+            dst[b].qs[i] = t[0] + 3*t[1] + 9*t[2] + 27*t[3] + 81*t[4];
+        }
+        std::memcpy(&dst[b].d, p + 26, 2);
+    }
+}
+
+void q1moe_repack_q2(const block_tq1_g128* src, uint8_t* dst, int blocks) {
+    ensure_lut();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int b = 0; b < blocks; ++b) {
+        uint8_t digits[136];
+        decode_block(src[b].qs, g_tq1_lut8u, digits);
+        uint8_t* p = dst + static_cast<size_t>(b) * 34;
+        std::memcpy(p, &src[b].d, 2);
+        for (int j = 0; j < 32; ++j) {
+            p[2 + j] = digits[j] | (digits[32 + j] << 2) | (digits[64 + j] << 4) | (digits[96 + j] << 6);
+        }
+    }
+}
+
 }  // extern "C"
 
 namespace {
+
+// Both layouts start with an fp16 scale. Quantize activations once, then reuse
+// their integer sums to remove the unsigned weight offset from every dot.
+template<int Bits>
+void packed_gemv(int rows, int cols, const uint8_t* weight, const float* x, const float* bias, float* out) {
+    constexpr int group = Bits == 2 ? 128 : 32;
+    constexpr int stride = Bits == 2 ? 34 : 18;
+    constexpr int offset = Bits == 2 ? 1 : 8;
+    const int blocks = (cols + group - 1) / group;
+    std::vector<int8_t> q(blocks * group, 0);
+    std::vector<float> scales(blocks);
+    std::vector<int> sums(blocks, 0);
+    for (int b = 0; b < blocks; ++b) {
+        const int end = std::min(cols, (b + 1) * group);
+        float peak = 0;
+        for (int i = b * group; i < end; ++i) peak = std::max(peak, std::fabs(x[i]));
+        const float inv = peak > 0 ? 127 / peak : 0;
+        scales[b] = peak / 127;
+        for (int i = b * group; i < end; ++i) {
+            q[i] = static_cast<int8_t>(std::round(x[i] * inv));
+            sums[b] += offset * q[i];
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (rows >= 256)
+#endif
+    for (int row = 0; row < rows; ++row) {
+        const uint8_t* p = weight + static_cast<size_t>(row) * blocks * stride;
+        float acc = bias ? bias[row] : 0;
+        for (int b = 0; b < blocks; ++b, p += stride) {
+            const int8_t* a = q.data() + b * group;
+            uint16_t h;
+            std::memcpy(&h, p, 2);
+            int dot = 0;
+#ifdef Q1MOE_AVX2
+            __m256i sum = _mm256_setzero_si256();
+            const auto mask = _mm256_set1_epi8((1 << Bits) - 1);
+            const auto packed = Bits == 2 ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2))
+                                          : _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2)));
+            for (int i = 0; i < group / 32; ++i) {
+                __m256i u;
+                if constexpr (Bits == 2) {
+                    u = _mm256_and_si256(_mm256_srli_epi16(packed, 2 * i), mask);
+                } else {
+                    u = _mm256_and_si256(_mm256_blend_epi32(packed, _mm256_srli_epi16(packed, 4), 0xf0), mask);
+                }
+                const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i));
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                sum = _mm256_dpbusd_epi32(sum, u, v);
+#else
+                const auto pairs = _mm256_maddubs_epi16(u, v);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
+#endif
+            }
+            dot = hsum_epi32(sum);
+#else
+            constexpr int plane = stride - 2;
+            for (int i = 0; i < group; ++i)
+                dot += ((p[2 + i % plane] >> (Bits * (i / plane))) & ((1 << Bits) - 1)) * a[i];
+#endif
+#if defined(Q1MOE_AVX2) && defined(__F16C__)
+            const float scale = _cvtsh_ss(h);
+#else
+            const float scale = q1moe_fp16_to_fp32(h);
+#endif
+            acc += scale * scales[b] * static_cast<float>(dot - sums[b]);
+        }
+        out[row] = acc;
+    }
+}
 
 void gemv_f32(int out_features, int in_features, const float* w, const float* x, float* out) {
 #ifdef _OPENMP
@@ -387,6 +591,7 @@ void gemv_f32(int out_features, int in_features, const float* w, const float* x,
 struct SwiGLUView {
     int inter = 0;
     bool dense = false;
+    bool packed_q2 = false;
     const block_tq1_g128* gate = nullptr;
     const block_tq1_g128* up = nullptr;
     const block_tq1_g128* down = nullptr;
@@ -419,13 +624,17 @@ void swiglu_forward(const SwiGLUView& v, int hidden, const float* xt, SwiGLUScra
     std::memcpy(s.x_up.data(), xt, static_cast<size_t>(hidden) * sizeof(float));
     q1moe_fwht_inplace(s.x_gate.data(), 1, hidden, v.gate_signs, v.bs_in);
     q1moe_fwht_inplace(s.x_up.data(), 1, hidden, v.up_signs, v.bs_in);
-    q1moe_gemv_tq1_g128(v.inter, hidden, v.gate, s.x_gate.data(), nullptr, s.gate.data());
-    q1moe_gemv_tq1_g128(v.inter, hidden, v.up, s.x_up.data(), nullptr, s.up.data());
+    auto gemv = [&](int rows, int cols, const block_tq1_g128* w, const float* x, float* y) {
+        if (v.packed_q2) packed_gemv<2>(rows, cols, reinterpret_cast<const uint8_t*>(w), x, nullptr, y);
+        else q1moe_gemv_tq1_g128(rows, cols, w, x, nullptr, y);
+    };
+    gemv(v.inter, hidden, v.gate, s.x_gate.data(), s.gate.data());
+    gemv(v.inter, hidden, v.up, s.x_up.data(), s.up.data());
     for (int i = 0; i < v.inter; ++i) {
         s.gate[i] = silu_f32(s.gate[i]) * s.up[i];
     }
     q1moe_fwht_inplace(s.gate.data(), 1, v.inter, v.down_signs, v.bs_inter);
-    q1moe_gemv_tq1_g128(hidden, v.inter, v.down, s.gate.data(), nullptr, out);
+    gemv(hidden, v.inter, v.down, s.gate.data(), out);
 }
 
 // torch.quantile(values, q) with linear interpolation, mirroring ATen's float32 arithmetic.
@@ -444,6 +653,10 @@ float quantile_linear(std::vector<float> values, float q) {
 
 extern "C" {
 
+void q1moe_gemv_q4(int rows, int cols, const uint8_t* weight, const float* x, const float* bias, float* out) {
+    packed_gemv<4>(rows, cols, weight, x, bias, out);
+}
+
 void q1moe_moe_forward_f32(
     int n_tokens,
     int hidden_size,
@@ -454,7 +667,7 @@ void q1moe_moe_forward_f32(
     int num_zero_experts,
     const int32_t* zero_types,
     int tc_enabled,
-    int merge_opposite_signs,
+    int dispatch_flags,
     const float* x,
     const float* router_w,
     const float* router_b,
@@ -497,6 +710,8 @@ void q1moe_moe_forward_f32(
     float* out_router_logits,
     int64_t* out_skipped_ffn_slots
 ) {
+    const bool merge_opposite_signs = dispatch_flags & 1;
+    const bool packed_q2 = dispatch_flags & 2;
     const int offset_zero = tc_enabled ? (2 * num_ffn_experts) : num_ffn_experts;
     const int total_choices = offset_zero + num_zero_experts;
     const int blocks_in = (hidden_size + QK_TQ1_G128 - 1) / QK_TQ1_G128;
@@ -632,6 +847,7 @@ void q1moe_moe_forward_f32(
     // Pass 2: dispatch zero-computation experts, routed FFN experts and the shared expert.
     auto routed_view = [&](int e) {
         SwiGLUView v;
+        v.packed_q2 = packed_q2;
         v.inter = moe_inter_size;
         v.bs_in = block_size_in;
         v.bs_inter = block_size_inter;
@@ -642,9 +858,13 @@ void q1moe_moe_forward_f32(
             v.up_w = dense_up_w + static_cast<size_t>(slot) * moe_inter_size * hidden_size;
             v.down_w = dense_down_w + static_cast<size_t>(slot) * hidden_size * moe_inter_size;
         } else {
-            v.gate = gate_exps + static_cast<size_t>(e) * moe_inter_size * blocks_in;
-            v.up = up_exps + static_cast<size_t>(e) * moe_inter_size * blocks_in;
-            v.down = down_exps + static_cast<size_t>(e) * hidden_size * blocks_inter;
+            auto at = [&](const block_tq1_g128* w, size_t groups) {
+                const size_t bytes = e * groups * (packed_q2 ? 34 : sizeof(block_tq1_g128));
+                return reinterpret_cast<const block_tq1_g128*>(reinterpret_cast<const uint8_t*>(w) + bytes);
+            };
+            v.gate = at(gate_exps, moe_inter_size * blocks_in);
+            v.up = at(up_exps, moe_inter_size * blocks_in);
+            v.down = at(down_exps, hidden_size * blocks_inter);
             v.gate_signs = gate_signs ? (gate_signs + static_cast<size_t>(e) * hidden_size) : nullptr;
             v.up_signs = up_signs ? (up_signs + static_cast<size_t>(e) * hidden_size) : nullptr;
             v.down_signs = down_signs ? (down_signs + static_cast<size_t>(e) * moe_inter_size) : nullptr;
@@ -653,6 +873,7 @@ void q1moe_moe_forward_f32(
     };
 
     SwiGLUView shared_view;
+    shared_view.packed_q2 = packed_q2;
     if (has_shared_expert && shexp_inter_size > 0) {
         shared_view.inter = shexp_inter_size;
         shared_view.dense = shexp_dense != 0;

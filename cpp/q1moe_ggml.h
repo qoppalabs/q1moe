@@ -32,6 +32,10 @@ void q1moe_fwht_inplace(
 );
 
 void q1moe_quantize_row_tq1_g128(const float* src, block_tq1_g128* dst, int k);
+// Optional CPU decode layout: fp16 scale and four planes of 32 two-bit digits.
+void q1moe_repack_q2(const block_tq1_g128* src, uint8_t* dst, int blocks);
+void q1moe_from_ptq1(const uint8_t* src, block_tq1_g128* dst, int blocks);
+void q1moe_gemv_q4(int rows, int cols, const uint8_t* weight, const float* x, const float* bias, float* out);
 void q1moe_dequantize_row_tq1_g128(const block_tq1_g128* src, float* dst, int k);
 
 float q1moe_vec_dot_tq1_g128_f32(int n, const block_tq1_g128* vx, const float* y_rot);
@@ -68,7 +72,7 @@ void q1moe_moe_forward_f32(
     int num_zero_experts,
     const int32_t* zero_types,
     int tc_enabled,
-    int merge_opposite_signs,
+    int dispatch_flags,  // bit 0: merge opposite signs, bit 1: all ternary stacks repacked by q1moe_repack_q2
     const float* x,
     const float* router_w,
     const float* router_b,

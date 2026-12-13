@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import os
 import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -104,7 +105,7 @@ class _TokenReader:
 class GraphDecoder:
     """Static-cache batch-1 decoder; the per-token step is a CUDA graph on CUDA, eager elsewhere."""
 
-    def __init__(self, model: nn.Module, use_graph: bool = True) -> None:
+    def __init__(self, model: nn.Module, use_graph: bool = True, kv_int8: Optional[bool] = None) -> None:
         self.model = model
         self.device = next(model.parameters()).device
         self.use_graph = bool(use_graph) and self.device.type == "cuda"
@@ -122,6 +123,12 @@ class GraphDecoder:
         self._graphs: Dict[int, Tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
         self._slice_kv = False  # the cache's update() returns K/V cut to self._attend positions
         self._attend: Optional[int] = None  # None = whole cache (prefill)
+        # int8 KV cache + Triton decode attention (q1moe.export.kv_quant); opt-in, it changes numerics.
+        if kv_int8 is None:
+            kv_int8 = os.environ.get("Q1MOE_KV_INT8") == "1"
+        from q1moe.export.triton_runtime import triton_available
+
+        self.kv_int8 = bool(kv_int8) and triton_available(self.device)
         # Step inputs live at fixed addresses so the captured graph reads the current values.
         self._ids = torch.zeros((1, 1), dtype=torch.long, device=self.device)
         self._pos = torch.zeros((1, 1), dtype=torch.long, device=self.device)
@@ -132,6 +139,14 @@ class GraphDecoder:
     def _new_cache(self, max_len: int) -> Any:
         from transformers import StaticCache
 
+        if self.kv_int8:
+            from q1moe.export.kv_quant import install_kv8_attention, make_quantized_static_cache
+
+            # The write position is the decoder's _cache_pos; the kernel reads only filled positions, so no buckets.
+            cache = make_quantized_static_cache(self.model.config, max_len, self.device, self._cache_pos)
+            install_kv8_attention(self.model, cache)
+            self._slice_kv = False
+            return cache
         try:
             cache = StaticCache(config=self.model.config, max_cache_len=max_len)
         except TypeError:  # transformers < 4.56
@@ -197,6 +212,9 @@ class GraphDecoder:
         ar = torch.arange(n, device=self.device)
         cols = torch.arange(self._cache_len, device=self.device)
         mask = (cols[None, :] <= ar[:, None]).view(1, 1, n, self._cache_len)
+        if self.kv_int8:  # the prompt attends to its own exact keys/values, written from position 0
+            self._cache_pos.fill_(0)
+            mask = mask[..., :n]
         logits = self._forward(input_ids, ar[None], ar, mask)
         assert self._mask is not None
         self._mask[..., :n] = True
@@ -375,12 +393,13 @@ class GraphDecoder:
             return None
 
 
-def install_cuda_graph_generate(model: nn.Module, force: bool = False) -> Optional[GraphDecoder]:
-    """Route model.generate through GraphDecoder (CUDA only unless force=True, which decodes eagerly)."""
+def install_cuda_graph_generate(model: nn.Module, force: bool = False, kv_int8: Optional[bool] = None) -> Optional[GraphDecoder]:
+    """Route model.generate through GraphDecoder (CUDA only unless force=True, which decodes eagerly).
+    kv_int8: int8 KV cache + Triton decode attention (default: Q1MOE_KV_INT8=1)."""
     device = next(model.parameters()).device
     if device.type != "cuda" and not force:
         return None
-    decoder = GraphDecoder(model, use_graph=device.type == "cuda")
+    decoder = GraphDecoder(model, use_graph=device.type == "cuda", kv_int8=kv_int8)
     original = model.generate
 
     def generate(*args: Any, **kwargs: Any):

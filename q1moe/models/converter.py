@@ -6,11 +6,13 @@ import json
 import shutil
 import time
 import warnings
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from q1moe.config import Q1MoEConfig
 from q1moe.device import (
@@ -84,14 +86,16 @@ class Q1MoERuntimeTracker:
         }
 
 
+def _reset_runtime_tracker(model: nn.Module, _args: tuple, kwargs: Dict[str, Any]) -> None:
+    # Deep copies share the hook function, so resolve the tracker on the model being run.
+    model.q1moe_tracker.reset(kwargs.get("attention_mask"))
+
+
 def attach_tracker_reset_hook(model: nn.Module, tracker: Q1MoERuntimeTracker) -> None:
     if getattr(model, "_q1moe_reset_hook", None) is not None:
         model._q1moe_reset_hook.remove()
-    handle = model.register_forward_pre_hook(
-        lambda _mod, _args, kwargs: tracker.reset(kwargs.get("attention_mask")), with_kwargs=True
-    )
-    model._q1moe_reset_hook = handle
     model.q1moe_tracker = tracker
+    model._q1moe_reset_hook = model.register_forward_pre_hook(_reset_runtime_tracker, with_kwargs=True)
 
 
 def install_runtime_tracker(model: nn.Module, blocks: List[Q1MoESparseBlock]) -> Q1MoERuntimeTracker:
@@ -148,11 +152,10 @@ def _extract_linear_from_tensor(
     bias: Optional[torch.Tensor] = None,
 ) -> nn.Linear:
     out_f, in_f = weight_2d.shape
-    lin = nn.Linear(in_f, out_f, bias=bias is not None, device=weight_2d.device, dtype=weight_2d.dtype)
-    with torch.no_grad():
-        lin.weight.copy_(weight_2d)
-        if bias is not None and lin.bias is not None:
-            lin.bias.copy_(bias)
+    lin = nn.Linear(in_f, out_f, bias=bias is not None, device="meta")
+    lin.weight = nn.Parameter(weight_2d)
+    if bias is not None:
+        lin.bias = nn.Parameter(bias)
     return lin
 
 
@@ -173,6 +176,12 @@ def _convert_expert_stack_batched(
     return nn.ModuleList([SwiGLUBundleExpert(g, u, d) for g, u, d in zip(g_mods, u_mods, d_mods)])
 
 
+def _sample_activations(samples: torch.Tensor) -> torch.Tensor:
+    rows = torch.linspace(0, len(samples) - 1, min(len(samples), 384), device=samples.device).long()
+    return samples.index_select(0, rows)
+
+
+@torch.no_grad()
 def _convert_single_expert(
     g_lin: nn.Linear,
     u_lin: nn.Linear,
@@ -181,15 +190,75 @@ def _convert_single_expert(
     cfg: Q1MoEConfig,
     fmt: str,
     act_diag: Optional[torch.Tensor],
+    samples: Optional[torch.Tensor] = None,
+    shared: bool = False,
 ) -> SwiGLUBundleExpert:
     """Convert one expert's gate/up/down linears, keeping FP16 when the allocation says so."""
+    width = None if shared else cfg.ternary.routed_width
+    # Leave rarely routed experts on the weight-only path. Bound the largest
+    # intermediate (one contribution per group, token and output channel).
+    fit = (
+        samples is not None and len(samples) >= 64 and fmt != "fp16" and not cfg.ternary.ste_mode
+        and all(p.bias is None for p in (g_lin, u_lin, d_lin))
+    )
+    if fit:
+        x = _sample_activations(samples).float()
+        gate = F.linear(x, g_lin.weight.float())
+        up = F.linear(x, u_lin.weight.float())
+        hidden = F.silu(gate) * up
+        target = F.linear(hidden, d_lin.weight.float())
+    if width is not None and width != g_lin.out_features:
+        if any(p.bias is not None for p in (g_lin, u_lin, d_lin)):
+            raise ValueError("Routed channel pruning requires bias-free experts.")
+        # A channel contributes down[:, i] * SiLU(gate[i] @ x) * (up[i] @ x).
+        score = g_lin.weight.float().square().sum(1) * u_lin.weight.float().square().sum(1)
+        if fit:
+            # Blend observed energy with the weight prior so infrequent channels retain some protection.
+            observed = hidden.square().mean(0)
+            score = score / score.mean().clamp_min(1e-12) + observed / observed.mean().clamp_min(1e-12)
+        score *= d_lin.weight.float().square().sum(0)
+        keep = score.topk(width).indices.sort().values
+        g_lin = _extract_linear_from_tensor(g_lin.weight.index_select(0, keep))
+        u_lin = _extract_linear_from_tensor(u_lin.weight.index_select(0, keep))
+        d_lin = _extract_linear_from_tensor(d_lin.weight.index_select(1, keep))
+        if fit:
+            gate, up = gate[:, keep], up[:, keep]
     if fmt == "fp16":
         return SwiGLUBundleExpert(g_lin, u_lin, d_lin)
-    return SwiGLUBundleExpert(
+    expert = SwiGLUBundleExpert(
         TernaryG128Linear.from_linear(g_lin, cfg.ternary, f"{tag}.gate", act_diag),
         TernaryG128Linear.from_linear(u_lin, cfg.ternary, f"{tag}.up", act_diag),
         TernaryG128Linear.from_linear(d_lin, cfg.ternary, f"{tag}.down", None),
     )
+    if fit:
+        g = expert.gate_proj.fit_scales_(x, gate)
+        u = expert.up_proj.fit_scales_(x, up)
+        # Reconstruct the original full-width expert, including the contribution lost to pruning.
+        expert.down_proj.fit_scales_(F.silu(g) * u, target)
+    return expert
+
+
+@torch.no_grad()
+def _fit_shared_residual(teacher: nn.Module, block: Q1MoESparseBlock, samples: torch.Tensor) -> None:
+    """Use the shared down projection to correct the combined MoE output after routing."""
+    shared = block.shared_expert
+    if not isinstance(shared, SwiGLUBundleExpert) or not isinstance(shared.down_proj, TernaryG128Linear):
+        return
+    if shared.down_proj.bias is not None or shared.down_proj.ste_mode:
+        return
+    x = _sample_activations(samples)
+    reference = teacher(x.unsqueeze(0))
+    estimate = block(x.unsqueeze(0))
+    block.last_router_output = None  # don't retain calibration tensors when moving the layer to CPU
+    reference = reference[0] if isinstance(reference, tuple) else reference
+    estimate = estimate[0] if isinstance(estimate, tuple) else estimate
+    residual = reference.squeeze(0).float() - estimate.squeeze(0).float()
+    hidden = F.silu(shared.gate_proj(x.float())) * shared.up_proj(x.float())
+    if block.shared_expert_gate is not None:
+        # Move the scalar gate before the bias-free projection. No division by near-zero gates.
+        gate = block.shared_expert_gate
+        hidden *= gate(x.to(gate.weight.dtype)).float().sigmoid()
+    shared.down_proj.fit_scales_(hidden, shared.down_proj(hidden) + residual)
 
 
 def _convert_single_moe_layer(
@@ -197,6 +266,7 @@ def _convert_single_moe_layer(
     cfg: Q1MoEConfig,
     profiler: Optional[MCMoEProfiler] = None,
     bit_allocation: Optional[Dict[Tuple[int, int], str]] = None,
+    samples: Optional[torch.Tensor] = None,
 ) -> Q1MoESparseBlock:
     moe_mod = spec.moe_module
     router_mod = getattr(moe_mod, spec.router_attr)
@@ -205,7 +275,18 @@ def _convert_single_moe_layer(
 
     converted_experts = nn.ModuleList()
     # Whole-expert stacks plus float32 quantization scratch can exceed laptop GPU VRAM.
-    batch_ternary = device.type != "cuda" and all(
+    width = cfg.ternary.routed_width
+    if width is not None and (width <= 0 or width > spec.moe_intermediate_size or width % 128):
+        raise ValueError(f"routed_width must be a positive multiple of 128 up to {spec.moe_intermediate_size}")
+    if samples is not None:
+        with torch.no_grad():
+            routing = F.linear(samples.float(), router_mod.weight.float())
+            selected = routing.topk(spec.top_k, dim=-1).indices
+
+    def expert_samples(index: int) -> Optional[torch.Tensor]:
+        return samples[(selected == index).any(dim=-1)] if samples is not None else None
+
+    batch_ternary = samples is None and width is None and device.type != "cuda" and all(
         (bit_allocation or {}).get((spec.layer_idx, e_idx), "ternary_g128") != "fp16"
         for e_idx in range(spec.num_experts)
     )
@@ -234,15 +315,20 @@ def _convert_single_moe_layer(
                 act_diag = profiler.get_act_sq_diag(spec.layer_idx, e_idx) if profiler is not None else None
                 gu_slice = gate_up[e_idx].t() if transposed_gu else gate_up[e_idx]
                 fmt = (bit_allocation or {}).get((spec.layer_idx, e_idx), "ternary_g128")
+                dn_slice = down[e_idx].t() if transposed_dn else down[e_idx]
+                if fmt == "fp16":
+                    # Keeping views here would retain the full unquantized expert stack.
+                    gu_slice, dn_slice = gu_slice.clone(), dn_slice.clone()
                 converted_experts.append(
                     _convert_single_expert(
                         _extract_linear_from_tensor(gu_slice[: spec.moe_intermediate_size]),
                         _extract_linear_from_tensor(gu_slice[spec.moe_intermediate_size :]),
-                        _extract_linear_from_tensor(down[e_idx].t() if transposed_dn else down[e_idx]),
+                        _extract_linear_from_tensor(dn_slice),
                         f"L{spec.layer_idx}.E{e_idx}",
                         cfg,
                         fmt,
                         act_diag,
+                        expert_samples(e_idx),
                     )
                 )
     else:
@@ -285,6 +371,7 @@ def _convert_single_moe_layer(
                         cfg,
                         fmt,
                         act_diag,
+                        expert_samples(e_idx),
                     )
                 )
 
@@ -293,10 +380,9 @@ def _convert_single_moe_layer(
         raw_shared = getattr(moe_mod, spec.shared_expert_attr)
         if cfg.ternary.quantize_shared_experts and hasattr(raw_shared, "gate_proj"):
             tag = f"L{spec.layer_idx}.shexp"
-            shared_exp = SwiGLUBundleExpert(
-                TernaryG128Linear.from_linear(raw_shared.gate_proj, cfg.ternary, f"{tag}.gate"),
-                TernaryG128Linear.from_linear(raw_shared.up_proj, cfg.ternary, f"{tag}.up"),
-                TernaryG128Linear.from_linear(raw_shared.down_proj, cfg.ternary, f"{tag}.down"),
+            shared_exp = _convert_single_expert(
+                raw_shared.gate_proj, raw_shared.up_proj, raw_shared.down_proj,
+                tag, cfg, "ternary_g128", None, samples, shared=True,
             )
         else:
             shared_exp = raw_shared
@@ -317,7 +403,7 @@ def _convert_single_moe_layer(
         pretrained_gate_weight=router_w,
     ).to(device=device)
 
-    return Q1MoESparseBlock(
+    block = Q1MoESparseBlock(
         layer_idx=spec.layer_idx,
         hidden_size=spec.hidden_size,
         experts=converted_experts,
@@ -330,6 +416,10 @@ def _convert_single_moe_layer(
         return_tuple=spec.mlp_returns_tuple,
         odp_threshold=_initial_odp_threshold(cfg, spec.layer_idx),
     )
+    block._original_width = spec.moe_intermediate_size
+    if samples is not None and len(samples) >= 64 and cfg.ternary.quantize_shared_experts:
+        _fit_shared_residual(moe_mod, block, samples)
+    return block
 
 
 def _module_storage_breakdown(mod: nn.Module) -> Tuple[int, int, int]:
@@ -380,7 +470,7 @@ def model_storage_stats(model: nn.Module) -> Dict[str, float]:
                 other_params -= mod.latent_weight.numel()
 
     total_bytes += max(other_params, 0) * 2  # FP16 non-ternary parameters
-    fp16_total_bytes = ternary_weights * 2 + max(other_params, 0) * 2
+    fp16_total_bytes = getattr(model, "_q1moe_base_bytes", (ternary_weights + max(other_params, 0)) * 2)
     bpw = (ternary_bytes * 8.0 / ternary_weights) if ternary_weights > 0 else 16.0
 
     routed_fp16_b = 0
@@ -393,6 +483,9 @@ def model_storage_stats(model: nn.Module) -> Dict[str, float]:
     for mod in model.modules():
         if isinstance(mod, Q1MoESparseBlock):
             rf, rc, rw = _module_storage_breakdown(mod.experts)
+            original_width = getattr(mod, "_original_width", mod.experts[0].gate_proj.out_features)
+            removed = (original_width - mod.experts[0].gate_proj.out_features) * 3 * mod.hidden_size * len(mod.experts)
+            rf += 2 * removed
             routed_fp16_b += rf
             routed_comp_b += rc
             routed_weights += rw
@@ -491,6 +584,34 @@ def format_compression_summary(stats: Dict[str, Any], gguf_bytes: Optional[int] 
     return "\n".join(lines)
 
 
+LM_HEAD_TAG = "lm_head"
+
+
+def _round_dense_weights(model: nn.Module) -> None:
+    """Round frozen Q4_0 weights only after the full-precision teacher pass."""
+    from q1moe.quant.q4_0 import round_q4_0_
+
+    modules = [model.get_input_embeddings(), model.get_output_embeddings()]
+    for layer in find_decoder_layers(model):
+        attn = getattr(layer, "self_attn", None)
+        modules.extend(getattr(attn, name, None) for name in ("q_proj", "k_proj", "v_proj", "o_proj"))
+    for module in modules:
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            round_q4_0_(module.weight)
+
+
+def _quantize_lm_head(model: nn.Module, cfg: Q1MoEConfig) -> None:
+    """Ternary output head (untied heads only: a tied head shares its matrix with the embedding table)."""
+    head = getattr(model, "lm_head", None)
+    if not isinstance(head, nn.Linear):
+        return
+    if getattr(getattr(model, "config", None), "tie_word_embeddings", False):
+        warnings.warn("quantize_lm_head skipped: the output head is tied to the token embeddings.", stacklevel=2)
+        cfg.ternary.quantize_lm_head = False
+        return
+    model.lm_head = TernaryG128Linear.from_linear(head, cfg.ternary, LM_HEAD_TAG)
+
+
 def _quantize_attention(layer: nn.Module, layer_idx: int, cfg: Q1MoEConfig) -> None:
     attn = getattr(layer, "self_attn", None)
     for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
@@ -505,6 +626,7 @@ def convert_moe_model(
     calibration_batches: Optional[List[torch.Tensor]] = None,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """Convert any HuggingFace/PyTorch MoE model in-place into a Q1MoE Ternary+MoE+++TC-MoE model."""
+    model._q1moe_base_bytes = 2 * sum(p.numel() for p in model.parameters())
     specs = inspect_moe_model(model)
     if not specs:
         raise ValueError("No MoE layers discovered on the supplied model.")
@@ -551,6 +673,10 @@ def convert_moe_model(
     if cfg.ternary.quantize_attention:
         for layer_idx, layer in enumerate(find_decoder_layers(model)):
             _quantize_attention(layer, layer_idx, cfg)
+    if cfg.ternary.quantize_lm_head:
+        _quantize_lm_head(model, cfg)
+    if cfg.ternary.q4_dense:
+        _round_dense_weights(model)
 
     install_runtime_tracker(model, blocks)
     stats = model_storage_stats(model)
@@ -559,7 +685,7 @@ def convert_moe_model(
         "num_ffn_experts_per_layer": specs[0].num_experts,
         "top_k": specs[0].top_k,
         "hidden_size": specs[0].hidden_size,
-        "moe_intermediate_size": specs[0].moe_intermediate_size,
+        "moe_intermediate_size": blocks[0].experts[0].gate_proj.out_features,
         "zero_experts_per_layer": cfg.moe_pp.total_zero_experts,
         "tc_moe_enabled": cfg.tc_moe.enabled,
         "mc_moe_profile": profiles_summary,
@@ -648,14 +774,15 @@ def _initial_odp_threshold(cfg: Q1MoEConfig, layer_idx: int) -> float:
 
 def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESparseBlock:
     """Build an empty Q1MoESparseBlock shell for zero-OOM checkpoint loading."""
+    width = cfg.ternary.routed_width or spec.moe_intermediate_size
     experts = nn.ModuleList()
     for e_idx in range(spec.num_experts):
         tag = f"L{spec.layer_idx}.E{e_idx}"
         experts.append(
             SwiGLUBundleExpert(
-                _empty_ternary(spec.hidden_size, spec.moe_intermediate_size, f"{tag}.gate", cfg),
-                _empty_ternary(spec.hidden_size, spec.moe_intermediate_size, f"{tag}.up", cfg),
-                _empty_ternary(spec.moe_intermediate_size, spec.hidden_size, f"{tag}.down", cfg),
+                _empty_ternary(spec.hidden_size, width, f"{tag}.gate", cfg),
+                _empty_ternary(spec.hidden_size, width, f"{tag}.up", cfg),
+                _empty_ternary(width, spec.hidden_size, f"{tag}.down", cfg),
             )
         )
 
@@ -686,7 +813,7 @@ def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESp
         tc_cfg=cfg.tc_moe,
         pretrained_gate_weight=torch.zeros((spec.num_experts, spec.hidden_size), dtype=torch.float32),
     )
-    return Q1MoESparseBlock(
+    block = Q1MoESparseBlock(
         layer_idx=spec.layer_idx,
         hidden_size=spec.hidden_size,
         experts=experts,
@@ -699,6 +826,8 @@ def build_empty_moe_layer_shell(spec: MoELayerSpec, cfg: Q1MoEConfig) -> Q1MoESp
         return_tuple=spec.mlp_returns_tuple,
         odp_threshold=_initial_odp_threshold(cfg, spec.layer_idx),
     )
+    block._original_width = spec.moe_intermediate_size
+    return block
 
 
 def load_converted_q1moe_checkpoint(
@@ -715,6 +844,7 @@ def load_converted_q1moe_checkpoint(
 
     with init_empty_weights():
         model = AutoModelForCausalLM.from_config(hf_cfg)
+    model._q1moe_base_bytes = 2 * sum(p.numel() for p in model.parameters())
 
     specs = inspect_moe_model(model)
     blocks = []
@@ -748,6 +878,10 @@ def load_converted_q1moe_checkpoint(
                             bias=proj.bias is not None,
                         ),
                     )
+
+    head = getattr(model, "lm_head", None)
+    if "lm_head.packed_trits" in state_dict and isinstance(head, nn.Linear):
+        model.lm_head = _empty_ternary(head.in_features, head.out_features, LM_HEAD_TAG, cfg)
 
     match_saved_dense_projections(model, state_dict.keys())
     model.load_state_dict(state_dict, strict=True, assign=True)
@@ -859,7 +993,9 @@ def stream_convert_hf_checkpoint(
     from accelerate import init_empty_weights
     from transformers import AutoConfig, AutoModelForCausalLM
     from q1moe.losses.moe_losses import perplexity_from_nll
-    from q1moe.pipelines.teacher_cache import TeacherDistillationCache, topk_logits_and_ce
+    from q1moe.pipelines.teacher_cache import (
+        TeacherDistillationCache, calibration_indices, topk_logits_and_ce, topk_probability_mass,
+    )
 
     if cfg.mc_moe.enabled and cfg.mc_moe.target_avg_bits != 1.75:
         warnings.warn(
@@ -871,6 +1007,18 @@ def stream_convert_hf_checkpoint(
     out_dir_path = Path(output_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
     target_dev = resolve_device(device)
+    fit_rows = None
+    if cfg.ternary.calibrate_experts and calibration_batches and target_dev.type != "xla":
+        mask = (
+            torch.cat(calibration_masks).cpu().bool() if calibration_masks is not None
+            else torch.ones_like(torch.cat(calibration_batches), device="cpu", dtype=torch.bool)
+        )
+        train, _ = calibration_indices(len(mask), cfg.auto_feedback.validation_samples)
+        # Use the same chat split as Auto-Feedback, and never fit padding positions.
+        row, col = mask[train].nonzero(as_tuple=True)
+        fit_rows = (train[row] * mask.shape[1] + col).to(target_dev)
+        if verbose:
+            print(f"[q1moe] Calibrating experts on {len(fit_rows)} tokens from {len(train)} training chats.", flush=True)
     source = ShardSource(
         model_id_or_path,
         cache_dir=cache_dir,
@@ -884,6 +1032,7 @@ def stream_convert_hf_checkpoint(
 
         with init_empty_weights():
             model = AutoModelForCausalLM.from_config(hf_cfg)
+        model._q1moe_base_bytes = 2 * sum(p.numel() for p in model.parameters())
         attach_generation_config(model, source.local_dir)
 
         layers = find_decoder_layers(model)
@@ -953,6 +1102,7 @@ def stream_convert_hf_checkpoint(
             specs = inspect_moe_model(temp_wrapper)
 
             layer_profiler: Optional[MCMoEProfiler] = None
+            moe_inputs: List[torch.Tensor] = []
             if calib_h is not None:
                 layers[l_idx].eval()
                 if specs and cfg.mc_moe.enabled:
@@ -964,7 +1114,16 @@ def stream_convert_hf_checkpoint(
                     if hasattr(hf_cfg, "layer_types") and l_idx < len(hf_cfg.layer_types)
                     else "full_attention"
                 )
-                with torch.no_grad():
+
+                def capture_inputs(_mod, args, kwargs):
+                    x = args[0] if args else kwargs["hidden_states"]
+                    moe_inputs.append(x.detach().reshape(-1, x.shape[-1]))
+
+                capture = (
+                    specs[0].moe_module.register_forward_pre_hook(capture_inputs, with_kwargs=True)
+                    if specs and fit_rows is not None else nullcontext()
+                )
+                with torch.no_grad(), capture:
                     for b_i in range(len(calib_h)):
                         layer_kwargs: Dict[str, Any] = {
                             "attention_mask": causal_masks_list[b_i].get(layer_type),
@@ -984,7 +1143,10 @@ def stream_convert_hf_checkpoint(
                 spec = specs[0]
                 spec.layer_idx = l_idx
                 n_exp_conv = spec.num_experts
-                block = _convert_single_moe_layer(spec, cfg, profiler=layer_profiler)
+                samples = torch.cat(moe_inputs).index_select(0, fit_rows) if moe_inputs else None
+                moe_inputs.clear()
+                block = _convert_single_moe_layer(spec, cfg, profiler=layer_profiler, samples=samples)
+                del samples
                 streamed_blocks.append(block)
                 setattr(layers[l_idx], spec.moe_attr_name, block)
                 del spec
@@ -1014,7 +1176,8 @@ def stream_convert_hf_checkpoint(
             all_masks: List[torch.Tensor] = []
             all_vals: List[torch.Tensor] = []
             all_idx: List[torch.Tensor] = []
-            total_nll = 0.0
+            all_mass: List[torch.Tensor] = []
+            all_nll: List[torch.Tensor] = []
             total_tokens = 0
             with torch.no_grad():
                 for b_i, (ids, h) in enumerate(zip(calibration_batches, calib_h)):
@@ -1026,27 +1189,37 @@ def stream_convert_hf_checkpoint(
                     h_norm = norm_mod(h) if norm_mod is not None else h
                     logits = lm_head(h_norm)
                     ids_dev = ids.to(logits.device)
-                    vals, idx, loss_t, shift_toks_t = topk_logits_and_ce(logits, ids_dev, mask, teacher_topk)
+                    vals, idx, loss_t, shift_toks_t = topk_logits_and_ce(
+                        logits, ids_dev, mask, teacher_topk, per_sequence=True,
+                    )
+                    mass = topk_probability_mass(logits, vals)
                     mark_step_if_xla(target_dev)
-                    if loss_t is not None and shift_toks_t is not None:
-                        total_nll += float(loss_t.item())
-                        total_tokens += int(shift_toks_t.item())
+                    all_nll.append(loss_t.cpu())
+                    total_tokens += int(shift_toks_t.sum().item())
                     all_ids.append(ids.cpu())
                     all_masks.append(mask.cpu())
                     all_vals.append(vals.half().cpu())
                     all_idx.append(idx.int().cpu())
+                    all_mass.append(mass.cpu())
             if norm_mod is not None:
                 norm_mod.to("cpu")
             lm_head.to("cpu")
-            baseline_ppl = perplexity_from_nll(total_nll, total_tokens)
+            sequence_nll = torch.cat(all_nll)
+            baseline_ppl = perplexity_from_nll(sequence_nll.double().sum().item(), total_tokens)
             teacher_cache = TeacherDistillationCache(
                 input_ids=torch.cat(all_ids, dim=0),
                 topk_logits=torch.cat(all_vals, dim=0),
                 topk_indices=torch.cat(all_idx, dim=0),
+                topk_mass=torch.cat(all_mass, dim=0),
+                sequence_nll=sequence_nll,
                 baseline_ppl=baseline_ppl,
                 attention_mask=torch.cat(all_masks, dim=0),
             )
 
+        if cfg.ternary.quantize_lm_head:
+            _quantize_lm_head(model, cfg)  # after the teacher cache: its logits use the full-precision head
+        if cfg.ternary.q4_dense:
+            _round_dense_weights(model)
         install_runtime_tracker(model, streamed_blocks)
         stats = model_storage_stats(model)
         out_path = save_converted_q1moe_checkpoint(model, cfg, output_dir, hf_config=hf_cfg)

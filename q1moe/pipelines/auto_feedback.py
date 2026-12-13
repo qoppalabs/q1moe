@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import time
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -53,8 +55,12 @@ class CycleEvaluation:
     gen_max_token_run: Optional[float] = None
     gen_max_repeat_span: Optional[float] = None
     gen_eos_rate: Optional[float] = None
+    gen_empty_rate: Optional[float] = None
+    gen_failed_prompts: Optional[int] = None
+    gen_prompt_count: Optional[int] = None
     gen_mean_len: Optional[float] = None
     gen_sla_passed: Optional[bool] = None
+    failed_checks: List[str] = field(default_factory=list)
 
 
 _MAX_LOOP_PERIOD = 32
@@ -109,28 +115,36 @@ def repetition_metrics(seqs: List[List[int]], eos_ids: Sequence[int]) -> Dict[st
         "gen_max_token_run": float(max_run),
         "gen_max_repeat_span": float(max_span),
         "gen_eos_rate": ended / n,
+        "gen_empty_rate": lengths.count(0) / n,
         "gen_mean_len": sum(lengths) / n,
     }
 
 
 def generation_gate(metrics: Dict[str, float], reference: Optional["CycleEvaluation"], af_cfg: Any) -> bool:
-    """Absolute loop caps, plus no regression beyond the slack vs the reference (first cycle that met the caps).
+    """Absolute loop caps and regression limits relative to the first clean cycle."""
+    return not _generation_failures(metrics, reference, af_cfg)
 
-    Cycle 0 is the untrained conversion and can be fully degenerate, so it is not a usable baseline by itself.
-    """
-    within_caps = (
-        metrics["gen_repeat_4gram"] <= af_cfg.gen_max_repeat_4gram
-        and metrics["gen_max_repeat_span"] <= af_cfg.gen_max_repeat_span
-    )
-    if not within_caps or reference is None or reference.gen_repeat_4gram is None:
-        return within_caps
-    checks = [
-        metrics["gen_repeat_4gram"] <= reference.gen_repeat_4gram + af_cfg.gen_max_rep4_increase,
-        metrics["gen_eos_rate"] >= (reference.gen_eos_rate or 0.0) - af_cfg.gen_max_eos_rate_drop,
-    ]
-    if reference.gen_max_repeat_span is not None:
-        checks.append(metrics["gen_max_repeat_span"] <= reference.gen_max_repeat_span + af_cfg.gen_max_span_increase)
-    return all(checks)
+
+def _generation_failures(metrics: Dict[str, float], reference: Optional[CycleEvaluation], af_cfg: Any) -> List[str]:
+    failures = []
+    if metrics.get("gen_failed_prompts", 0):
+        failures.append(f"{metrics['gen_failed_prompts']} empty or looping replies")
+    elif metrics.get("gen_empty_rate", 0.0):
+        failures.append("empty reply")
+    rep_limit = af_cfg.gen_max_repeat_4gram
+    span_limit = af_cfg.gen_max_repeat_span
+    if reference is not None and reference.gen_repeat_4gram is not None:
+        rep_limit = min(rep_limit, reference.gen_repeat_4gram + af_cfg.gen_max_rep4_increase)
+        if reference.gen_max_repeat_span is not None:
+            span_limit = min(span_limit, reference.gen_max_repeat_span + af_cfg.gen_max_span_increase)
+        eos_floor = (reference.gen_eos_rate or 0.0) - af_cfg.gen_max_eos_rate_drop
+        if not metrics["gen_eos_rate"] >= eos_floor:
+            failures.append(f"EOS {metrics['gen_eos_rate']:.1%} below {eos_floor:.1%} vs cycle {reference.cycle}")
+    if not metrics["gen_repeat_4gram"] <= rep_limit:
+        failures.append(f"repeated 4-grams {metrics['gen_repeat_4gram']:.1%} above {rep_limit:.1%}")
+    if not metrics["gen_max_repeat_span"] <= span_limit:
+        failures.append(f"repeated span {metrics['gen_max_repeat_span']:g} above {span_limit:g}")
+    return failures
 
 
 @dataclass
@@ -144,9 +158,13 @@ class AutoFeedbackReport:
     best_zero_ratio: float
     best_effective_active_experts: float
     cycles: List[CycleEvaluation] = field(default_factory=list)
+    training_samples: int = 0
+    validation_samples: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            "training_samples": self.training_samples,
+            "validation_samples": self.validation_samples,
             "baseline_ppl": self.baseline_ppl,
             "best_cycle": self.best_cycle,
             "best_val_ppl": self.best_val_ppl,
@@ -208,7 +226,15 @@ class AutoFeedbackPipeline:
                 eos_token_id=eos_ids or None,
                 pad_token_id=tok.pad_token_id,
             )
-        return repetition_metrics(out[:, enc["input_ids"].shape[1] :].tolist(), eos_ids)
+        replies = out[:, enc["input_ids"].shape[1] :].tolist()
+        metrics = repetition_metrics(replies, eos_ids)
+        # A looping reply can be hidden by averaging it with five clean ones.
+        metrics["gen_prompt_count"] = len(replies)
+        metrics["gen_failed_prompts"] = sum(
+            not generation_gate(repetition_metrics([reply], eos_ids), None, self.cfg.auto_feedback)
+            for reply in replies
+        )
+        return metrics
 
     def _moe_blocks(self) -> List[Q1MoESparseBlock]:
         return sorted(
@@ -222,6 +248,8 @@ class AutoFeedbackPipeline:
         return num_layers >= 6 and (idx < 2 or idx >= num_layers - 2)
 
     def _init_per_layer_targets(self, num_layers: int) -> List[float]:
+        if not self.cfg.moe_pp.total_zero_experts:
+            return [0.0] * num_layers
         base = float(self.cfg.tc_moe.target_skip_ratio)
         return [
             max(0.05, 0.5 * base) if self._is_boundary_layer(idx, num_layers) else base
@@ -253,7 +281,10 @@ class AutoFeedbackPipeline:
 
         t0 = time.perf_counter()
         with torch.no_grad():
-            for ids, mask, t_vals, t_idx in cache.iter_masked_batches(self.cfg.retro_train.batch_size, shuffle=False):
+            batch_size = self.cfg.retro_train.batch_size
+            for start in range(0, cache.num_sequences, batch_size):
+                indices = slice(start, start + batch_size)
+                ids, mask, t_vals, t_idx = cache.masked_batch(indices)
                 ids_dev = ids.to(device)
                 mask_dev = mask.to(device)
                 out = self.model(input_ids=ids_dev, attention_mask=mask_dev, use_cache=False)
@@ -271,6 +302,7 @@ class AutoFeedbackPipeline:
                     t_idx.to(device),
                     temperature=1.0,
                     attention_mask=mask_dev,
+                    teacher_topk_mass=cache.topk_mass[indices] if cache.topk_mass is not None else None,
                 )
                 mark_step_if_xla(device)
 
@@ -307,13 +339,14 @@ class AutoFeedbackPipeline:
         tok_per_sec = measured_tokens / elapsed
 
         af_cfg = self.cfg.auto_feedback
-        gen_ok = generation_gate(gen_metrics, reference, af_cfg) if gen_metrics else None
-        sla_ok = (
-            ppl_delta_pct <= af_cfg.max_ppl_delta_pct
-            and mean_kl <= af_cfg.max_kl_div
-            and mean_zero >= af_cfg.min_skip_ratio
-            and gen_ok is not False
-        )
+        failures = _generation_failures(gen_metrics, reference, af_cfg) if gen_metrics else []
+        gen_ok = not failures if gen_metrics else None
+        if not ppl_delta_pct <= af_cfg.max_ppl_delta_pct:
+            failures.append(f"PPL delta {ppl_delta_pct:+.2f}% exceeds {af_cfg.max_ppl_delta_pct:g}%")
+        if not mean_kl <= af_cfg.max_kl_div:
+            failures.append(f"KL {mean_kl:.4f} exceeds {af_cfg.max_kl_div:.4f}")
+        if not mean_zero >= af_cfg.min_skip_ratio:
+            failures.append(f"skip {mean_zero:.1%} below {af_cfg.min_skip_ratio:.1%}")
         return CycleEvaluation(
             cycle=cycle,
             action_taken=action_taken,
@@ -325,7 +358,8 @@ class AutoFeedbackPipeline:
             mean_entropy_ratio=mean_ent,
             tokens_per_sec=tok_per_sec,
             mean_target_skip=mean_target_skip,
-            sla_passed=sla_ok,
+            sla_passed=not failures,
+            failed_checks=failures,
             gen_sla_passed=gen_ok,
             **gen_metrics,
         )
@@ -367,6 +401,14 @@ class AutoFeedbackPipeline:
             and ev.gen_sla_passed is not False
         )
 
+    def _failed_generation_rank(self, ev: CycleEvaluation) -> tuple[float, ...]:
+        """Minimize the worse of the two repetition ratios relative to their configured caps."""
+        cfg = self.cfg.auto_feedback
+        rep = (ev.gen_repeat_4gram or 0.0) / max(cfg.gen_max_repeat_4gram, 1e-8)
+        span = (ev.gen_max_repeat_span or 0.0) / max(cfg.gen_max_repeat_span, 1e-8)
+        return (ev.gen_empty_rate or 0.0, ev.gen_failed_prompts or 0,
+                max(rep, span), rep + span, ev.val_ppl, ev.mean_kl_div)
+
     def _is_better(self, ev: CycleEvaluation, best: CycleEvaluation) -> bool:
         kl_limit = max(best.mean_kl_div * 1.15, self.cfg.auto_feedback.max_kl_div)
         if ev.sla_passed and ev.mean_kl_div <= kl_limit:
@@ -376,12 +418,35 @@ class AutoFeedbackPipeline:
             ) or ev.mean_zero_ratio > best.mean_zero_ratio + 0.03
         if best.sla_passed:
             return False
+        # Even if both cycles miss the PPL/KL limits, keep usable generation over a lower KL.
+        gen_ok, best_gen_ok = ev.gen_sla_passed, best.gen_sla_passed
+        if gen_ok is not None and best_gen_ok is not None and gen_ok != best_gen_ok:
+            return gen_ok
+        if gen_ok is False and best_gen_ok is False:
+            return self._failed_generation_rank(ev) < self._failed_generation_rank(best)
         # Neither meets the full SLA (often only the skip floor): a cycle within the accuracy limits beats one
         # outside them, else lower KL. Plain lowest-KL once picked PPL +48% over +14% on Qwen1.5-MoE.
         ev_ok, best_ok = self._accuracy_ok(ev), self._accuracy_ok(best)
         if ev_ok != best_ok:
             return ev_ok
+        # Once both meet the KL limit, minimize the remaining validation PPL gap.
+        cfg = self.cfg.auto_feedback
+        if cfg.validation_samples and max(ev.mean_kl_div, best.mean_kl_div) <= cfg.max_kl_div:
+            return (ev.val_ppl, ev.mean_kl_div) < (best.val_ppl, best.mean_kl_div)
         return ev.mean_kl_div < best.mean_kl_div
+
+    def _prefer_for_recovery(self, ev: CycleEvaluation, current: CycleEvaluation | None) -> bool:
+        """For further distillation, prefer teacher fidelity once validation PPL is in budget."""
+        cfg = self.cfg.auto_feedback
+        if not cfg.validation_samples or ev.gen_failed_prompts != 0:
+            return False
+        if not math.isfinite(ev.val_ppl) or not math.isfinite(ev.mean_kl_div):
+            return False
+
+        def rank(candidate: CycleEvaluation) -> tuple[bool, float, float]:
+            return (candidate.ppl_delta_pct > cfg.max_ppl_delta_pct, candidate.mean_kl_div, candidate.val_ppl)
+
+        return current is None or rank(ev) < rank(current)
 
     def run(
         self,
@@ -399,6 +464,8 @@ class AutoFeedbackPipeline:
         cycles: list[CycleEvaluation] = []
         best_state: dict[str, torch.Tensor] = {}
         best_eval: CycleEvaluation | None = None
+        recovery_state: dict[str, torch.Tensor] = {}
+        recovery_eval: CycleEvaluation | None = None
         finished = False
         if resume and checkpoint is not None:
             device = next(self.model.parameters()).device
@@ -407,6 +474,11 @@ class AutoFeedbackPipeline:
             cycles = [CycleEvaluation(**cycle) for cycle in state["cycles"]]
             best_eval = cycles[state["best_cycle"]]
             best_state = {name: tensor.clone() for name, tensor in state["best_state"].items()}
+            if state.get("recovery_cycle") is not None:
+                recovery_eval = cycles[state["recovery_cycle"]]
+                recovery_state = best_state if recovery_eval is best_eval else {
+                    name: tensor.clone() for name, tensor in state["recovery_state"].items()
+                }
             per_layer_targets = state["per_layer_targets"]
             steps_per_cycle = state["steps_per_cycle"]
             finished = state["finished"]
@@ -420,7 +492,18 @@ class AutoFeedbackPipeline:
                 steps_per_cycle = self.cfg.retro_train.steps_per_cycle
 
         af_cfg = self.cfg.auto_feedback
+        train_cache = eval_cache = cache
+        split = "calibration"
+        if af_cfg.validation_samples:
+            train_cache, eval_cache = cache.split_validation(af_cfg.validation_samples)
+            split = "validation"
+            if verbose:
+                print(
+                    f"[q1moe] {train_cache.num_sequences} training chats, {eval_cache.num_sequences} validation "
+                    f"chats | teacher validation PPL={eval_cache.baseline_ppl:.3f}", flush=True,
+                )
         trainer = RetroTrainer(self.model, self.cfg)
+        can_skip = self.cfg.moe_pp.total_zero_experts > 0
 
         for c_idx in range(len(cycles), max(af_cfg.max_cycles, 0) + 1):
             if finished:
@@ -435,14 +518,30 @@ class AutoFeedbackPipeline:
                     or prev.gen_sla_passed is False  # looping or regressed generation: pull back toward the teacher
                 )
                 speed_headroom = (
-                    prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
+                    can_skip and prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
                     and prev.mean_zero_ratio < af_cfg.max_skip_ratio
                 )
 
                 if prev.mean_entropy_ratio < af_cfg.min_entropy_ratio:
                     self.cfg.tc_moe.aux_loss_alpha = min(0.25, self.cfg.tc_moe.aux_loss_alpha * 1.5)
 
-                if accuracy_violated:
+                lr_scale = 1.0
+                if not can_skip:
+                    assert best_eval is not None
+                    if self._prefer_for_recovery(prev, recovery_eval):
+                        recovery_eval = prev
+                        recovery_state = best_state if prev is best_eval else self._snapshot_mutable_state()
+                    # Each train() starts a new cosine schedule. Reduce its peak after the first pass.
+                    lr_scale = 0.5 ** (c_idx - 1)
+                    parent = prev
+                    if prev.gen_sla_passed is False:
+                        # Missing EOS at the token budget can coexist with a large KL improvement.
+                        # A later looping cycle should roll back to that progress, not the initial model.
+                        parent = recovery_eval or best_eval
+                        if parent is not prev:
+                            self._restore_mutable_state(recovery_state if recovery_eval else best_state)
+                    action = f"distill_no_skip_lr_x{lr_scale:g}_from_cycle_{parent.cycle}"
+                elif accuracy_violated:
                     per_layer_targets = [max(0.05, t - af_cfg.skip_step_down) for t in per_layer_targets]
                     self.cfg.retro_train.kd_weight = min(2.0, self.cfg.retro_train.kd_weight * 1.25)
                     for b in blocks:
@@ -460,9 +559,12 @@ class AutoFeedbackPipeline:
                 else:
                     action = "pareto_polish_retro_train"
 
-                trainer.train(cache, steps=steps_per_cycle, per_layer_target_skip=per_layer_targets, verbose=verbose)
+                trainer.train(
+                    train_cache, steps=steps_per_cycle, per_layer_target_skip=per_layer_targets,
+                    verbose=verbose, lr_scale=lr_scale,
+                )
             ev = self.evaluate(
-                cache,
+                eval_cache,
                 cycle=c_idx,
                 action_taken=action,
                 mean_target_skip=sum(per_layer_targets) / max(len(per_layer_targets), 1),
@@ -472,17 +574,20 @@ class AutoFeedbackPipeline:
             if verbose:
                 print(
                     f"[q1moe] [Auto-Feedback Cycle {ev.cycle}] action={ev.action_taken} | "
-                    f"PPL={ev.val_ppl:.3f} ({ev.ppl_delta_pct:+.2f}%) | KL={ev.mean_kl_div:.4f} | "
+                    f"{split} PPL={ev.val_ppl:.3f} ({ev.ppl_delta_pct:+.2f}%) | KL={ev.mean_kl_div:.4f} | "
                     f"skip={ev.mean_zero_ratio * 100:.1f}% (k_eff={ev.effective_active_experts:.2f})"
                     + (
                         f" | held-out gen [{'ok' if ev.gen_sla_passed else 'FAIL'}]: "
+                        f"empty/looping={ev.gen_failed_prompts}/{ev.gen_prompt_count} "
                         f"rep4={(ev.gen_repeat_4gram or 0) * 100:.1f}% d1={ev.gen_distinct_1 or 0:.2f} "
                         f"d2={ev.gen_distinct_2 or 0:.2f} run={ev.gen_max_token_run or 0:.0f} "
                         f"span={ev.gen_max_repeat_span or 0:.0f} eos={(ev.gen_eos_rate or 0) * 100:.0f}% "
+                        f"empty={(ev.gen_empty_rate or 0) * 100:.0f}% "
                         f"len={ev.gen_mean_len or 0:.0f}"
                         if ev.gen_repeat_4gram is not None
                         else ""
-                    ),
+                    )
+                    + (" | missed " + ", ".join(ev.failed_checks) if ev.failed_checks else ""),
                     flush=True,
                 )
 
@@ -492,7 +597,7 @@ class AutoFeedbackPipeline:
 
             finished = (
                 c_idx > 0 and ev.sla_passed
-                and ev.mean_zero_ratio >= self.cfg.tc_moe.target_skip_ratio and not speed_headroom
+                and (not can_skip or ev.mean_zero_ratio >= self.cfg.tc_moe.target_skip_ratio) and not speed_headroom
             )
             if checkpoint is not None:
                 # Continue with the last cycle's weights, not the best-cycle weights returned to callers.
@@ -502,6 +607,8 @@ class AutoFeedbackPipeline:
                     cycles=[asdict(cycle) for cycle in cycles],
                     best_cycle=best_eval.cycle,
                     best_state=best_state,
+                    recovery_cycle=recovery_eval.cycle if recovery_eval else None,
+                    recovery_state=recovery_state if recovery_eval is not best_eval else None,
                     per_layer_targets=per_layer_targets,
                     steps_per_cycle=steps_per_cycle,
                     finished=finished,
@@ -509,9 +616,17 @@ class AutoFeedbackPipeline:
 
         assert best_eval is not None
         self._restore_mutable_state(best_state)
+        if best_eval.gen_sla_passed is False:
+            warnings.warn(
+                f"Selected cycle {best_eval.cycle} failed held-out generation checks. "
+                "Review the cycle metrics for repetition and EOS regressions before using this checkpoint.",
+                stacklevel=2,
+            )
 
         return AutoFeedbackReport(
-            baseline_ppl=cache.baseline_ppl,
+            training_samples=train_cache.num_sequences,
+            validation_samples=af_cfg.validation_samples,
+            baseline_ppl=eval_cache.baseline_ppl,
             best_cycle=best_eval.cycle,
             best_val_ppl=best_eval.val_ppl,
             best_ppl_delta_pct=best_eval.ppl_delta_pct,

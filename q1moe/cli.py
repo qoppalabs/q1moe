@@ -235,6 +235,7 @@ def _cmd_export_prism(args: argparse.Namespace) -> int:
     from q1moe.export.prism_export import export_prism_hf, prism_quantize_args
     from q1moe.models.converter import load_converted_q1moe_checkpoint
 
+    import json
     import shlex
 
     model, cfg = load_converted_q1moe_checkpoint(args.checkpoint, device="cpu")
@@ -245,6 +246,8 @@ def _cmd_export_prism(args: argparse.Namespace) -> int:
     print(f"  llama-quantize {quant} model-f16.gguf model-ptq1_0.gguf PTQ1_0")
     if getattr(model.config, "model_type", "") == "qwen2_moe":
         print("  (qwen2moe needs cpp/prism_qwen2moe_hadamard.patch applied to that llama.cpp first)")
+    if "q1moe" in json.loads((out / "config.json").read_text(encoding="utf-8")):
+        print("  (MoE++/TC-MoE/gating-residual router: also apply cpp/prism_q1moe_moepp.patch; ODP is not applied there)")
     return 0
 
 
@@ -323,6 +326,25 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
                 flush=True,
             )
         model, loaded_cfg = load_converted_q1moe_checkpoint(init_dir, device="cpu")
+        if args.config:
+            # Reuse the converted weights and teacher logits, but honor new training settings.
+            if (
+                cfg.base_model_id != loaded_cfg.base_model_id
+                or cfg.ternary != loaded_cfg.ternary
+                or cfg.moe_pp != loaded_cfg.moe_pp
+                or cfg.tc_moe != loaded_cfg.tc_moe
+                or cfg.mc_moe.enabled != loaded_cfg.mc_moe.enabled
+                or cfg.mc_moe.target_avg_bits != loaded_cfg.mc_moe.target_avg_bits
+                or cfg.mc_moe.odp_threshold != loaded_cfg.mc_moe.odp_threshold
+                or cfg.retro_train.seq_len != loaded_cfg.retro_train.seq_len
+                or (
+                    cfg.ternary.calibrate_experts
+                    and cfg.auto_feedback.validation_samples != loaded_cfg.auto_feedback.validation_samples
+                )
+            ):
+                raise ValueError("Conversion settings changed. Use a new --out directory or --force-reconvert.")
+            loaded_cfg.retro_train = cfg.retro_train
+            loaded_cfg.auto_feedback = cfg.auto_feedback
         cfg = loaded_cfg
         cfg.retro_train.gradient_checkpointing = not xla_mode
         cfg.retro_train.steps_per_cycle = args.steps_per_cycle
@@ -350,9 +372,23 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
         cache.save(cache_path)
 
     print("[q1moe] Stage 2/3: Running Auto-Feedback + Retro-Training...", flush=True)
+    rt = cfg.retro_train
+    print(
+        f"[q1moe] {cache.num_sequences} calibration chats | CE weight={rt.ce_weight:g}, "
+        f"final EOS multiplier={rt.final_eos_weight:g} | "
+        f"KD weight={rt.kd_weight:g}, T={rt.kd_temperature:g} | "
+        f"KD includes vocabulary tail={cache.topk_mass is not None and rt.kd_temperature == 1.0}",
+        flush=True,
+    )
     model = model.to(target_dev)
     cfg.auto_feedback.gen_eval_max_new_tokens = args.gen_eval_tokens
     af = AutoFeedbackPipeline(model, cfg, tokenizer=_gen_eval_tokenizer(args.model, args.gen_eval_tokens))
+    if args.training_seed is not None:
+        import torch
+
+        # Conversion and checkpoint loading consume different amounts of random state.
+        torch.manual_seed(args.training_seed)
+        print(f"[q1moe] Training seed={args.training_seed}", flush=True)
     af_report = af.run(cache=cache, steps_per_cycle=args.steps_per_cycle)
     af_report.save_json(tuned_dir / "auto_feedback_report.json")
     save_converted_q1moe_checkpoint(model, cfg, tuned_dir)
@@ -404,15 +440,25 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
 
 
 def _load_gguf_for_inference(args: argparse.Namespace):
+    import torch
     from transformers import AutoTokenizer
 
     from q1moe.device import resolve_device
     from q1moe.export.gguf_loader import load_q1moe_gguf
 
-    dev = resolve_device(args.device)
+    cpp = getattr(args, "cpp", False)
+    dev = resolve_device("cpu" if cpp and args.device == "auto" else args.device)
+    if cpp and dev.type != "cpu":
+        raise ValueError("--cpp requires --device cpu or auto.")
     print(f"[q1moe] Loading {args.gguf} on {dev} ...", flush=True)
-    model, cfg = load_q1moe_gguf(args.gguf, device=dev, hf_config=args.hf_model)
-    if not getattr(args, "no_fused", False):
+    model, cfg = load_q1moe_gguf(
+        args.gguf, device=dev, hf_config=args.hf_model, dtype=torch.float32 if cpp else None, cpp=cpp
+    )
+    if cpp:
+        from q1moe.export.ctypes_bridge import install_cpp_moe_runtime
+
+        print(f"[q1moe] C++ CPU kernels on {install_cpp_moe_runtime(model)} MoE layer(s)", flush=True)
+    elif not getattr(args, "no_fused", False):
         from q1moe.export.triton_runtime import install_triton_moe_runtime, triton_available
 
         if triton_available(dev):
@@ -640,6 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--device", default="auto", help="auto, cuda, tpu, xla, or cpu")
     p_all.add_argument("--cycles", type=int, default=3)
     p_all.add_argument("--steps-per-cycle", type=int, default=25)
+    p_all.add_argument("--training-seed", type=int, help="Seed PyTorch immediately before Auto-Feedback")
     p_all.add_argument("--mode", choices=["q1moe_native", "stock_compat"], default="q1moe_native")
     p_all.add_argument("--calib-jsonl", default=None, help=CALIB_JSONL_HELP)
     p_all.add_argument("--gen-eval-tokens", type=int, default=64, help=GEN_EVAL_HELP)
@@ -676,6 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=helptxt)
         p.add_argument("--gguf", required=True, help="Path to the q1moe_native .gguf")
+        p.add_argument("--cpp", action="store_true", help="Use the C++ CPU MoE runtime (requires CMake and C++17)")
         p.add_argument("--device", default="auto", help="auto, cuda, or cpu")
         p.add_argument("--hf-model", default=None, help="Config/tokenizer source (default: base model id in the GGUF)")
         p.add_argument("--max-new-tokens", type=int, default=256)

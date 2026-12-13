@@ -29,6 +29,43 @@ from q1moe.pipelines.training_checkpoint import (
 from q1moe.quant.ternary_g128 import TernaryG128Linear
 
 
+@torch.no_grad()
+def _repeat_kd_weights(logits, ids, mask, teacher_indices, multiplier):
+    """Focus distillation on repeated continuations rejected by both teacher and training text."""
+    if multiplier == 1.0 or ids.shape[1] < 2:
+        return mask
+    predicted = logits[:, :-1].argmax(-1)
+    tokens = ids.masked_fill(~mask.bool(), -1)
+    # At position i, compare (ids[i], predicted[i]) only to bigrams ending at or before i.
+    history = torch.nn.functional.pad(tokens[:, :-1], (32, 0), value=-1).unfold(1, 33, 1)
+    repeats = (
+        (history[:, :, :-1] == tokens[:, :-1, None])
+        & (history[:, :, 1:] == predicted.unsqueeze(-1))
+    ).any(-1)
+    mistakes = repeats & (predicted != teacher_indices[:, :-1, 0]) & (predicted != tokens[:, 1:])
+    mistakes &= mask[:, :-1].bool() & mask[:, 1:].bool()
+    weights = mask.float().clone()
+    weights[:, :-1].masked_fill_(mistakes, multiplier)
+    return weights
+
+
+def _final_eos_loss(logits, ids, mask, eos_ids):
+    """Return summed CE and count for the last reply terminator in complete chats."""
+    # ChatML also puts EOS after the system and user turns. Only accept a final
+    # EOS or one followed by the template's single trailing token (Qwen newline).
+    positions = torch.arange(ids.shape[1], device=ids.device)
+    valid = mask.bool()
+    last = torch.where(valid, positions, -1).amax(1)
+    end = valid & torch.isin(ids, eos_ids)
+    index = torch.where(end, positions, -1).amax(1)
+    prev = (index - 1).clamp_min(0)
+    rows = torch.arange(len(ids), device=ids.device)
+    keep = (index > 0) & (last - index <= 1) & valid[rows, prev]
+    labels = ids[rows, index.clamp_min(0)].masked_fill(~keep, -100)
+    loss = torch.nn.functional.cross_entropy(logits[rows, prev].float(), labels, reduction="sum")
+    return loss, keep.sum()
+
+
 @dataclass
 class RetroTrainMetrics:
     """Metrics produced by a RetroTrainer execution."""
@@ -118,6 +155,7 @@ class RetroTrainer:
         checkpoint_path: str | Path | None = None,
         checkpoint_every: int = 50,
         resume: bool = False,
+        lr_scale: float = 1.0,
     ) -> RetroTrainMetrics:
         """Train through `steps` total updates, or resume using the saved training settings."""
         path = check_checkpoint_path(checkpoint_path, resume)
@@ -134,6 +172,13 @@ class RetroTrainer:
             active_scale_layers = None if saved_layers is None else set(saved_layers)
 
         rt_cfg = self.cfg.retro_train
+        eos_ids = None
+        if rt_cfg.final_eos_weight != 1.0:
+            eos = getattr(getattr(self.model, "generation_config", None), "eos_token_id", None)
+            if eos is None:
+                eos = getattr(getattr(self.model, "config", None), "eos_token_id", None)
+            if eos is not None:
+                eos_ids = torch.as_tensor(eos, dtype=torch.long, device=device).flatten()
         total_steps = int(steps if steps is not None else rt_cfg.steps_per_cycle)
         target_skip = self.cfg.tc_moe.target_skip_ratio if per_layer_target_skip is None else per_layer_target_skip
         if total_steps < 0 or rt_cfg.batch_size < 1 or (total_steps > 0 and cache.num_sequences == 0):
@@ -148,6 +193,8 @@ class RetroTrainer:
         if not param_groups:
             raise RuntimeError("No trainable parameters found in RetroTrainer.")
 
+        for group in param_groups:
+            group["lr"] *= lr_scale
         optimizer = torch.optim.AdamW(param_groups, weight_decay=rt_cfg.weight_decay)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(total_steps, 1))
         blocks = self._collect_moe_blocks()
@@ -197,6 +244,11 @@ class RetroTrainer:
             logits = out.logits  # [B, T, V]
 
             ce_sum, ce_tokens = shifted_ce_sum(logits, ids, mask)
+            if eos_ids is not None and ids.shape[1] > 1:
+                end_sum, end_count = _final_eos_loss(logits, ids, mask, eos_ids)
+                extra = rt_cfg.final_eos_weight - 1.0
+                ce_sum = ce_sum + extra * end_sum
+                ce_tokens = ce_tokens + extra * end_count
             ce_loss = ce_sum / ce_tokens.clamp_min(1)
 
             kd_loss = compute_sparse_kd_loss(
@@ -204,7 +256,8 @@ class RetroTrainer:
                 t_vals,
                 t_idx,
                 temperature=rt_cfg.kd_temperature,
-                attention_mask=mask,
+                attention_mask=_repeat_kd_weights(logits, ids, mask, t_idx, rt_cfg.kd_repeat_weight),
+                teacher_topk_mass=cache.topk_mass[indices] if cache.topk_mass is not None else None,
             )
 
             router_outputs = tracker.router_outputs if tracker is not None else [

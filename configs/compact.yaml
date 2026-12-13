@@ -1,0 +1,15 @@
+ternary:
+  routed_width: 1024
+  calibrate_experts: true
+  sign_scope: width
+  quantize_shared_experts: true
+  q4_dense: true
+moe_pp:
+  num_zero_experts: 0
+  num_copy_experts: 0
+  num_constant_experts: 0
+  gating_residuals: false
+tc_moe: {enabled: false, target_skip_ratio: 0.0}
+mc_moe: {enabled: false}
+retro_train: {batch_size: 2, seq_len: 128, kd_temperature: 1.0, kd_repeat_weight: 2.0, ce_weight: 0.025, final_eos_weight: 24.0}
+auto_feedback: {min_skip_ratio: 0.0, validation_samples: 4, max_ppl_delta_pct: 0.0}

@@ -25,7 +25,11 @@ class TernaryG128Config:
     alt_iters: int = 4
     quantize_shared_experts: bool = False
     quantize_attention: bool = False
+    quantize_lm_head: bool = False  # ternary output head (largest dense read at batch 1 after experts)
     ste_mode: bool = False
+    routed_width: Optional[int] = None  # keep the strongest SwiGLU channels per routed expert
+    calibrate_experts: bool = False  # fit channels and scales on streamed teacher activations
+    q4_dense: bool = False  # Q4_0 embeddings, dense attention and output head in native GGUF
 
 
 @dataclass
@@ -79,7 +83,9 @@ class RetroTrainConfig:
     seq_len: int = 128
     kd_temperature: float = 1.5
     kd_weight: float = 1.0
+    kd_repeat_weight: float = 1.0  # distillation multiplier for unsupported bigram repeats
     ce_weight: float = 0.0
+    final_eos_weight: float = 1.0  # relative CE weight at the last reply's end token
     mode: str = "scales_and_router"
     # False keeps router biases at their init (0 for plain experts): stock llama.cpp routers have no bias.
     train_router_bias: bool = True
@@ -91,6 +97,7 @@ class AutoFeedbackConfig:
     """Configuration for the closed-loop Pareto auto-feedback controller."""
 
     max_cycles: int = 4
+    validation_samples: int = 0  # reserve chats from the teacher cache for PPL and KL
     max_ppl_delta_pct: float = 25.0
     max_kl_div: float = 0.80
     min_skip_ratio: float = 0.15
