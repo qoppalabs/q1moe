@@ -374,7 +374,8 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
     print("[q1moe] Stage 2/3: Running Auto-Feedback + Retro-Training...", flush=True)
     rt = cfg.retro_train
     print(
-        f"[q1moe] {cache.num_sequences} calibration chats | CE weight={rt.ce_weight:g} | "
+        f"[q1moe] {cache.num_sequences} calibration chats | CE weight={rt.ce_weight:g}, "
+        f"final EOS multiplier={rt.final_eos_weight:g} | "
         f"KD weight={rt.kd_weight:g}, T={rt.kd_temperature:g} | "
         f"KD includes vocabulary tail={cache.topk_mass is not None and rt.kd_temperature == 1.0}",
         flush=True,

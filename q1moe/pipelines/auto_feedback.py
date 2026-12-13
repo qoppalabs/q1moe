@@ -59,6 +59,7 @@ class CycleEvaluation:
     gen_prompt_count: Optional[int] = None
     gen_mean_len: Optional[float] = None
     gen_sla_passed: Optional[bool] = None
+    failed_checks: List[str] = field(default_factory=list)
 
 
 _MAX_LOOP_PERIOD = 32
@@ -119,25 +120,30 @@ def repetition_metrics(seqs: List[List[int]], eos_ids: Sequence[int]) -> Dict[st
 
 
 def generation_gate(metrics: Dict[str, float], reference: Optional["CycleEvaluation"], af_cfg: Any) -> bool:
-    """Absolute loop caps, plus no regression beyond the slack vs the reference (first cycle that met the caps).
+    """Absolute loop caps and regression limits relative to the first clean cycle."""
+    return not _generation_failures(metrics, reference, af_cfg)
 
-    Cycle 0 is the untrained conversion and can be fully degenerate, so it is not a usable baseline by itself.
-    """
-    within_caps = (
-        metrics.get("gen_failed_prompts", 0) == 0
-        and metrics.get("gen_empty_rate", 0.0) == 0
-        and metrics["gen_repeat_4gram"] <= af_cfg.gen_max_repeat_4gram
-        and metrics["gen_max_repeat_span"] <= af_cfg.gen_max_repeat_span
-    )
-    if not within_caps or reference is None or reference.gen_repeat_4gram is None:
-        return within_caps
-    checks = [
-        metrics["gen_repeat_4gram"] <= reference.gen_repeat_4gram + af_cfg.gen_max_rep4_increase,
-        metrics["gen_eos_rate"] >= (reference.gen_eos_rate or 0.0) - af_cfg.gen_max_eos_rate_drop,
-    ]
-    if reference.gen_max_repeat_span is not None:
-        checks.append(metrics["gen_max_repeat_span"] <= reference.gen_max_repeat_span + af_cfg.gen_max_span_increase)
-    return all(checks)
+
+def _generation_failures(metrics: Dict[str, float], reference: Optional[CycleEvaluation], af_cfg: Any) -> List[str]:
+    failures = []
+    if metrics.get("gen_failed_prompts", 0):
+        failures.append(f"{metrics['gen_failed_prompts']} empty or looping replies")
+    elif metrics.get("gen_empty_rate", 0.0):
+        failures.append("empty reply")
+    rep_limit = af_cfg.gen_max_repeat_4gram
+    span_limit = af_cfg.gen_max_repeat_span
+    if reference is not None and reference.gen_repeat_4gram is not None:
+        rep_limit = min(rep_limit, reference.gen_repeat_4gram + af_cfg.gen_max_rep4_increase)
+        if reference.gen_max_repeat_span is not None:
+            span_limit = min(span_limit, reference.gen_max_repeat_span + af_cfg.gen_max_span_increase)
+        eos_floor = (reference.gen_eos_rate or 0.0) - af_cfg.gen_max_eos_rate_drop
+        if not metrics["gen_eos_rate"] >= eos_floor:
+            failures.append(f"EOS {metrics['gen_eos_rate']:.1%} below {eos_floor:.1%} vs cycle {reference.cycle}")
+    if not metrics["gen_repeat_4gram"] <= rep_limit:
+        failures.append(f"repeated 4-grams {metrics['gen_repeat_4gram']:.1%} above {rep_limit:.1%}")
+    if not metrics["gen_max_repeat_span"] <= span_limit:
+        failures.append(f"repeated span {metrics['gen_max_repeat_span']:g} above {span_limit:g}")
+    return failures
 
 
 @dataclass
@@ -332,13 +338,14 @@ class AutoFeedbackPipeline:
         tok_per_sec = measured_tokens / elapsed
 
         af_cfg = self.cfg.auto_feedback
-        gen_ok = generation_gate(gen_metrics, reference, af_cfg) if gen_metrics else None
-        sla_ok = (
-            ppl_delta_pct <= af_cfg.max_ppl_delta_pct
-            and mean_kl <= af_cfg.max_kl_div
-            and mean_zero >= af_cfg.min_skip_ratio
-            and gen_ok is not False
-        )
+        failures = _generation_failures(gen_metrics, reference, af_cfg) if gen_metrics else []
+        gen_ok = not failures if gen_metrics else None
+        if not ppl_delta_pct <= af_cfg.max_ppl_delta_pct:
+            failures.append(f"PPL delta {ppl_delta_pct:+.2f}% exceeds {af_cfg.max_ppl_delta_pct:g}%")
+        if not mean_kl <= af_cfg.max_kl_div:
+            failures.append(f"KL {mean_kl:.4f} exceeds {af_cfg.max_kl_div:.4f}")
+        if not mean_zero >= af_cfg.min_skip_ratio:
+            failures.append(f"skip {mean_zero:.1%} below {af_cfg.min_skip_ratio:.1%}")
         return CycleEvaluation(
             cycle=cycle,
             action_taken=action_taken,
@@ -350,7 +357,8 @@ class AutoFeedbackPipeline:
             mean_entropy_ratio=mean_ent,
             tokens_per_sec=tok_per_sec,
             mean_target_skip=mean_target_skip,
-            sla_passed=sla_ok,
+            sla_passed=not failures,
+            failed_checks=failures,
             gen_sla_passed=gen_ok,
             **gen_metrics,
         )
@@ -541,7 +549,7 @@ class AutoFeedbackPipeline:
                     f"skip={ev.mean_zero_ratio * 100:.1f}% (k_eff={ev.effective_active_experts:.2f})"
                     + (
                         f" | held-out gen [{'ok' if ev.gen_sla_passed else 'FAIL'}]: "
-                        f"failed={ev.gen_failed_prompts}/{ev.gen_prompt_count} "
+                        f"empty/looping={ev.gen_failed_prompts}/{ev.gen_prompt_count} "
                         f"rep4={(ev.gen_repeat_4gram or 0) * 100:.1f}% d1={ev.gen_distinct_1 or 0:.2f} "
                         f"d2={ev.gen_distinct_2 or 0:.2f} run={ev.gen_max_token_run or 0:.0f} "
                         f"span={ev.gen_max_repeat_span or 0:.0f} eos={(ev.gen_eos_rate or 0) * 100:.0f}% "
@@ -549,7 +557,8 @@ class AutoFeedbackPipeline:
                         f"len={ev.gen_mean_len or 0:.0f}"
                         if ev.gen_repeat_4gram is not None
                         else ""
-                    ),
+                    )
+                    + (" | missed " + ", ".join(ev.failed_checks) if ev.failed_checks else ""),
                     flush=True,
                 )
 

@@ -85,6 +85,7 @@ class RetroTrainConfig:
     kd_weight: float = 1.0
     kd_repeat_weight: float = 1.0  # distillation multiplier for unsupported bigram repeats
     ce_weight: float = 0.0
+    final_eos_weight: float = 1.0  # relative CE weight at the last reply's end token
     mode: str = "scales_and_router"
     # False keeps router biases at their init (0 for plain experts): stock llama.cpp routers have no bias.
     train_router_bias: bool = True
