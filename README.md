@@ -77,19 +77,31 @@ copies. The default C++ path uses FP32 activations.
 
 ### Experimental compact preset
 
-[`configs/compact.yaml`](configs/compact.yaml) keeps 1,024 channels per routed expert, ranked by the product
-of the gate, up and down weight norms. It quantizes routed and shared experts to ternary g128 and stores
+[`configs/compact.yaml`](configs/compact.yaml) keeps 1,024 channels per routed expert. During streaming
+conversion on CPU or CUDA, `calibrate_experts` ranks channels by observed SwiGLU activation energy and
+weight norms. It fits the existing ternary scales to the teacher's projections, including the full-width
+down projection. Each fit uses up to 384 tokens and checks four bounded updates on a reserved quarter
+of those tokens. The shared down projection then fits the remaining error of the combined MoE output.
+Experts with fewer than 64 tokens use weight norms alone. Padding and validation chats are excluded.
+The preset quantizes routed and shared experts to ternary g128 and stores
 embeddings, attention and the output head as Q4_0. The CUDA path expands Q4_0 to FP16 on load.
 The native GGUF reached 2.56 GiB on Qwen1.5-MoE-A2.7B-Chat. **The untrained conversion produced repetitive,
 incorrect answers.** Use it for experiments, retrain with `run-all`, and check quality before deployment.
-The compact preset mixes next-token cross-entropy (weight 0.25) with distillation (weight 1, temperature 1).
+The compact preset mixes next-token cross-entropy (weight 0.1) with distillation (weight 1, temperature 1).
+During training, `kd_repeat_weight: 2.0` doubles the relative distillation weight when a predicted bigram
+repeats within 32 tokens and both the teacher's top prediction and the training answer disagree with it.
 New teacher caches record the probability mass of the top 128 tokens so the loss can treat all other tokens
 as one group. Older caches still work with the original top-128 approximation. With no zero experts,
 the peak learning rate halves on each subsequent cycle and the skip target stays zero.
 
 Use a separate output directory for each conversion. When reusing `init` and `teacher_cache.pt`,
-`run-all --config` applies the training and Auto-Feedback settings again. Calibration PPL scores the
-training chats. The generation prompts are held out.
+`run-all --config` applies the training and Auto-Feedback settings again. The compact YAML reserves
+four chats for Auto-Feedback validation. Both teacher and student score the same tokens on this fixed split.
+Compact requires zero increase in validation perplexity or better. Once two cycles pass generation and
+meet the KL limit but miss this target, the lower validation perplexity wins.
+The separate generation prompts check for loops. Older caches lack per-chat teacher losses, so use a fresh
+output directory. For conversions without expert calibration, `auto_feedback.validation_samples: 0`
+scores the training chats instead.
 
 ```bash
 q1moe run-all --config configs/compact.yaml --out checkpoints/compact-training \
@@ -176,10 +188,13 @@ model already loops, it is a decoding/teacher issue, not compression. A speed ta
 tok/s per backend (warm-up excluded), split into time to first token (prefill) and the decode rate after it; compare
 `--backends hf,gguf,triton,graph` on the same GPU. Pick backends with `--backends`
 (e.g. `converted,gguf,cpp` when the base model does not fit). Auto-Feedback runs the same loop metrics on
-held-out prompts every cycle (`--gen-eval-tokens`). By default, repeated 4-grams above 10%, repeated spans over
-16 tokens, or excessive repetition or EOS regressions relative to the first clean cycle fail the generation checks.
+held-out prompts every cycle (`--gen-eval-tokens`). By default, **each reply** must be nonempty, have at
+most 10% repeated 4-grams and have no repeated span longer than 16 tokens. The report counts failures
+per prompt. Excessive repetition or EOS regressions relative to the first clean cycle also fail the overall check.
 Auto-Feedback prefers cycles that pass these checks even if all cycles miss the PPL or KL targets. If every
-cycle fails generation, it warns and keeps the lowest calibration PPL, breaking ties by KL.
+cycle fails generation, it warns and prefers fewer empty replies, then fewer failed prompts, then the smallest worst repetition ratio
+relative to the two caps. Ties use the sum of those ratios, then PPL and KL. With skipping disabled,
+training resumes from the best cycle after a generation regression. A selected cycle can still fail.
 
 ## Quickstart (GPU / TPU / NixOS)
 
@@ -189,6 +204,9 @@ On Kaggle, enable **GPU T4 x2** and **Internet**. Import one notebook per sessio
   Q8_0 model for local chat and records prefill, decode, WikiText-2 perplexity and a greedy reply. It runs the
   same workload on FP16 when GPU memory and disk permit. Download the GGUF and JSON from the notebook output.
 - [Q1MoE retraining](notebooks/q1moe_kaggle.ipynb) defaults to the experimental `compact` preset.
+  In a fresh session it adds 112 short conversations from [SmolTalk](https://huggingface.co/datasets/HuggingFaceTB/smoltalk)
+  to the 32 built-ins. Each cycle uses 64 two-chat updates and scores the other 16 chats for model selection.
+  Validation guides checkpoint selection. Use independent prompts before judging baseline quality.
   For unpublished changes, attach this checkout at `/kaggle/input/q1moe` or import the bundled
   `checkpoints/q1moe_kaggle_ready.ipynb` if available. Training uses one GPU. On T4 the speed table
   compares Q1MoE backends only. The teacher cache supplies the baseline perplexity.

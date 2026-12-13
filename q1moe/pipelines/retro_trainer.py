@@ -29,6 +29,26 @@ from q1moe.pipelines.training_checkpoint import (
 from q1moe.quant.ternary_g128 import TernaryG128Linear
 
 
+@torch.no_grad()
+def _repeat_kd_weights(logits, ids, mask, teacher_indices, multiplier):
+    """Focus distillation on repeated continuations rejected by both teacher and training text."""
+    if multiplier == 1.0 or ids.shape[1] < 2:
+        return mask
+    predicted = logits[:, :-1].argmax(-1)
+    tokens = ids.masked_fill(~mask.bool(), -1)
+    # At position i, compare (ids[i], predicted[i]) only to bigrams ending at or before i.
+    history = torch.nn.functional.pad(tokens[:, :-1], (32, 0), value=-1).unfold(1, 33, 1)
+    repeats = (
+        (history[:, :, :-1] == tokens[:, :-1, None])
+        & (history[:, :, 1:] == predicted.unsqueeze(-1))
+    ).any(-1)
+    mistakes = repeats & (predicted != teacher_indices[:, :-1, 0]) & (predicted != tokens[:, 1:])
+    mistakes &= mask[:, :-1].bool() & mask[:, 1:].bool()
+    weights = mask.float().clone()
+    weights[:, :-1].masked_fill_(mistakes, multiplier)
+    return weights
+
+
 @dataclass
 class RetroTrainMetrics:
     """Metrics produced by a RetroTrainer execution."""
@@ -207,7 +227,7 @@ class RetroTrainer:
                 t_vals,
                 t_idx,
                 temperature=rt_cfg.kd_temperature,
-                attention_mask=mask,
+                attention_mask=_repeat_kd_weights(logits, ids, mask, t_idx, rt_cfg.kd_repeat_weight),
                 teacher_topk_mass=cache.topk_mass[indices] if cache.topk_mass is not None else None,
             )
 

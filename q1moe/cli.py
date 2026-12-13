@@ -337,6 +337,10 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
                 or cfg.mc_moe.target_avg_bits != loaded_cfg.mc_moe.target_avg_bits
                 or cfg.mc_moe.odp_threshold != loaded_cfg.mc_moe.odp_threshold
                 or cfg.retro_train.seq_len != loaded_cfg.retro_train.seq_len
+                or (
+                    cfg.ternary.calibrate_experts
+                    and cfg.auto_feedback.validation_samples != loaded_cfg.auto_feedback.validation_samples
+                )
             ):
                 raise ValueError("Conversion settings changed. Use a new --out directory or --force-reconvert.")
             loaded_cfg.retro_train = cfg.retro_train

@@ -6,11 +6,13 @@ import json
 import shutil
 import time
 import warnings
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from q1moe.config import Q1MoEConfig
 from q1moe.device import (
@@ -174,6 +176,12 @@ def _convert_expert_stack_batched(
     return nn.ModuleList([SwiGLUBundleExpert(g, u, d) for g, u, d in zip(g_mods, u_mods, d_mods)])
 
 
+def _sample_activations(samples: torch.Tensor) -> torch.Tensor:
+    rows = torch.linspace(0, len(samples) - 1, min(len(samples), 384), device=samples.device).long()
+    return samples.index_select(0, rows)
+
+
+@torch.no_grad()
 def _convert_single_expert(
     g_lin: nn.Linear,
     u_lin: nn.Linear,
@@ -182,28 +190,75 @@ def _convert_single_expert(
     cfg: Q1MoEConfig,
     fmt: str,
     act_diag: Optional[torch.Tensor],
+    samples: Optional[torch.Tensor] = None,
+    shared: bool = False,
 ) -> SwiGLUBundleExpert:
     """Convert one expert's gate/up/down linears, keeping FP16 when the allocation says so."""
-    width = cfg.ternary.routed_width
+    width = None if shared else cfg.ternary.routed_width
+    # Leave rarely routed experts on the weight-only path. Bound the largest
+    # intermediate (one contribution per group, token and output channel).
+    fit = (
+        samples is not None and len(samples) >= 64 and fmt != "fp16" and not cfg.ternary.ste_mode
+        and all(p.bias is None for p in (g_lin, u_lin, d_lin))
+    )
+    if fit:
+        x = _sample_activations(samples).float()
+        gate = F.linear(x, g_lin.weight.float())
+        up = F.linear(x, u_lin.weight.float())
+        hidden = F.silu(gate) * up
+        target = F.linear(hidden, d_lin.weight.float())
     if width is not None and width != g_lin.out_features:
         if any(p.bias is not None for p in (g_lin, u_lin, d_lin)):
             raise ValueError("Routed channel pruning requires bias-free experts.")
         # A channel contributes down[:, i] * SiLU(gate[i] @ x) * (up[i] @ x).
-        # Rank its weight energy across all three factors, preserving their correspondence.
-        with torch.no_grad():
-            score = g_lin.weight.float().square().sum(1) * u_lin.weight.float().square().sum(1)
-            score *= d_lin.weight.float().square().sum(0)
-            keep = score.topk(width).indices.sort().values
-            g_lin = _extract_linear_from_tensor(g_lin.weight.index_select(0, keep))
-            u_lin = _extract_linear_from_tensor(u_lin.weight.index_select(0, keep))
-            d_lin = _extract_linear_from_tensor(d_lin.weight.index_select(1, keep))
+        score = g_lin.weight.float().square().sum(1) * u_lin.weight.float().square().sum(1)
+        if fit:
+            # Blend observed energy with the weight prior so infrequent channels retain some protection.
+            observed = hidden.square().mean(0)
+            score = score / score.mean().clamp_min(1e-12) + observed / observed.mean().clamp_min(1e-12)
+        score *= d_lin.weight.float().square().sum(0)
+        keep = score.topk(width).indices.sort().values
+        g_lin = _extract_linear_from_tensor(g_lin.weight.index_select(0, keep))
+        u_lin = _extract_linear_from_tensor(u_lin.weight.index_select(0, keep))
+        d_lin = _extract_linear_from_tensor(d_lin.weight.index_select(1, keep))
+        if fit:
+            gate, up = gate[:, keep], up[:, keep]
     if fmt == "fp16":
         return SwiGLUBundleExpert(g_lin, u_lin, d_lin)
-    return SwiGLUBundleExpert(
+    expert = SwiGLUBundleExpert(
         TernaryG128Linear.from_linear(g_lin, cfg.ternary, f"{tag}.gate", act_diag),
         TernaryG128Linear.from_linear(u_lin, cfg.ternary, f"{tag}.up", act_diag),
         TernaryG128Linear.from_linear(d_lin, cfg.ternary, f"{tag}.down", None),
     )
+    if fit:
+        g = expert.gate_proj.fit_scales_(x, gate)
+        u = expert.up_proj.fit_scales_(x, up)
+        # Reconstruct the original full-width expert, including the contribution lost to pruning.
+        expert.down_proj.fit_scales_(F.silu(g) * u, target)
+    return expert
+
+
+@torch.no_grad()
+def _fit_shared_residual(teacher: nn.Module, block: Q1MoESparseBlock, samples: torch.Tensor) -> None:
+    """Use the shared down projection to correct the combined MoE output after routing."""
+    shared = block.shared_expert
+    if not isinstance(shared, SwiGLUBundleExpert) or not isinstance(shared.down_proj, TernaryG128Linear):
+        return
+    if shared.down_proj.bias is not None or shared.down_proj.ste_mode:
+        return
+    x = _sample_activations(samples)
+    reference = teacher(x.unsqueeze(0))
+    estimate = block(x.unsqueeze(0))
+    block.last_router_output = None  # don't retain calibration tensors when moving the layer to CPU
+    reference = reference[0] if isinstance(reference, tuple) else reference
+    estimate = estimate[0] if isinstance(estimate, tuple) else estimate
+    residual = reference.squeeze(0).float() - estimate.squeeze(0).float()
+    hidden = F.silu(shared.gate_proj(x.float())) * shared.up_proj(x.float())
+    if block.shared_expert_gate is not None:
+        # Move the scalar gate before the bias-free projection. No division by near-zero gates.
+        gate = block.shared_expert_gate
+        hidden *= gate(x.to(gate.weight.dtype)).float().sigmoid()
+    shared.down_proj.fit_scales_(hidden, shared.down_proj(hidden) + residual)
 
 
 def _convert_single_moe_layer(
@@ -211,6 +266,7 @@ def _convert_single_moe_layer(
     cfg: Q1MoEConfig,
     profiler: Optional[MCMoEProfiler] = None,
     bit_allocation: Optional[Dict[Tuple[int, int], str]] = None,
+    samples: Optional[torch.Tensor] = None,
 ) -> Q1MoESparseBlock:
     moe_mod = spec.moe_module
     router_mod = getattr(moe_mod, spec.router_attr)
@@ -222,7 +278,15 @@ def _convert_single_moe_layer(
     width = cfg.ternary.routed_width
     if width is not None and (width <= 0 or width > spec.moe_intermediate_size or width % 128):
         raise ValueError(f"routed_width must be a positive multiple of 128 up to {spec.moe_intermediate_size}")
-    batch_ternary = width is None and device.type != "cuda" and all(
+    if samples is not None:
+        with torch.no_grad():
+            routing = F.linear(samples.float(), router_mod.weight.float())
+            selected = routing.topk(spec.top_k, dim=-1).indices
+
+    def expert_samples(index: int) -> Optional[torch.Tensor]:
+        return samples[(selected == index).any(dim=-1)] if samples is not None else None
+
+    batch_ternary = samples is None and width is None and device.type != "cuda" and all(
         (bit_allocation or {}).get((spec.layer_idx, e_idx), "ternary_g128") != "fp16"
         for e_idx in range(spec.num_experts)
     )
@@ -264,6 +328,7 @@ def _convert_single_moe_layer(
                         cfg,
                         fmt,
                         act_diag,
+                        expert_samples(e_idx),
                     )
                 )
     else:
@@ -306,6 +371,7 @@ def _convert_single_moe_layer(
                         cfg,
                         fmt,
                         act_diag,
+                        expert_samples(e_idx),
                     )
                 )
 
@@ -314,10 +380,9 @@ def _convert_single_moe_layer(
         raw_shared = getattr(moe_mod, spec.shared_expert_attr)
         if cfg.ternary.quantize_shared_experts and hasattr(raw_shared, "gate_proj"):
             tag = f"L{spec.layer_idx}.shexp"
-            shared_exp = SwiGLUBundleExpert(
-                TernaryG128Linear.from_linear(raw_shared.gate_proj, cfg.ternary, f"{tag}.gate"),
-                TernaryG128Linear.from_linear(raw_shared.up_proj, cfg.ternary, f"{tag}.up"),
-                TernaryG128Linear.from_linear(raw_shared.down_proj, cfg.ternary, f"{tag}.down"),
+            shared_exp = _convert_single_expert(
+                raw_shared.gate_proj, raw_shared.up_proj, raw_shared.down_proj,
+                tag, cfg, "ternary_g128", None, samples, shared=True,
             )
         else:
             shared_exp = raw_shared
@@ -352,6 +417,8 @@ def _convert_single_moe_layer(
         odp_threshold=_initial_odp_threshold(cfg, spec.layer_idx),
     )
     block._original_width = spec.moe_intermediate_size
+    if samples is not None and len(samples) >= 64 and cfg.ternary.quantize_shared_experts:
+        _fit_shared_residual(moe_mod, block, samples)
     return block
 
 
@@ -926,7 +993,9 @@ def stream_convert_hf_checkpoint(
     from accelerate import init_empty_weights
     from transformers import AutoConfig, AutoModelForCausalLM
     from q1moe.losses.moe_losses import perplexity_from_nll
-    from q1moe.pipelines.teacher_cache import TeacherDistillationCache, topk_logits_and_ce, topk_probability_mass
+    from q1moe.pipelines.teacher_cache import (
+        TeacherDistillationCache, calibration_indices, topk_logits_and_ce, topk_probability_mass,
+    )
 
     if cfg.mc_moe.enabled and cfg.mc_moe.target_avg_bits != 1.75:
         warnings.warn(
@@ -938,6 +1007,18 @@ def stream_convert_hf_checkpoint(
     out_dir_path = Path(output_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
     target_dev = resolve_device(device)
+    fit_rows = None
+    if cfg.ternary.calibrate_experts and calibration_batches and target_dev.type != "xla":
+        mask = (
+            torch.cat(calibration_masks).cpu().bool() if calibration_masks is not None
+            else torch.ones_like(torch.cat(calibration_batches), device="cpu", dtype=torch.bool)
+        )
+        train, _ = calibration_indices(len(mask), cfg.auto_feedback.validation_samples)
+        # Use the same chat split as Auto-Feedback, and never fit padding positions.
+        row, col = mask[train].nonzero(as_tuple=True)
+        fit_rows = (train[row] * mask.shape[1] + col).to(target_dev)
+        if verbose:
+            print(f"[q1moe] Calibrating experts on {len(fit_rows)} tokens from {len(train)} training chats.", flush=True)
     source = ShardSource(
         model_id_or_path,
         cache_dir=cache_dir,
@@ -1021,6 +1102,7 @@ def stream_convert_hf_checkpoint(
             specs = inspect_moe_model(temp_wrapper)
 
             layer_profiler: Optional[MCMoEProfiler] = None
+            moe_inputs: List[torch.Tensor] = []
             if calib_h is not None:
                 layers[l_idx].eval()
                 if specs and cfg.mc_moe.enabled:
@@ -1032,7 +1114,16 @@ def stream_convert_hf_checkpoint(
                     if hasattr(hf_cfg, "layer_types") and l_idx < len(hf_cfg.layer_types)
                     else "full_attention"
                 )
-                with torch.no_grad():
+
+                def capture_inputs(_mod, args, kwargs):
+                    x = args[0] if args else kwargs["hidden_states"]
+                    moe_inputs.append(x.detach().reshape(-1, x.shape[-1]))
+
+                capture = (
+                    specs[0].moe_module.register_forward_pre_hook(capture_inputs, with_kwargs=True)
+                    if specs and fit_rows is not None else nullcontext()
+                )
+                with torch.no_grad(), capture:
                     for b_i in range(len(calib_h)):
                         layer_kwargs: Dict[str, Any] = {
                             "attention_mask": causal_masks_list[b_i].get(layer_type),
@@ -1052,7 +1143,10 @@ def stream_convert_hf_checkpoint(
                 spec = specs[0]
                 spec.layer_idx = l_idx
                 n_exp_conv = spec.num_experts
-                block = _convert_single_moe_layer(spec, cfg, profiler=layer_profiler)
+                samples = torch.cat(moe_inputs).index_select(0, fit_rows) if moe_inputs else None
+                moe_inputs.clear()
+                block = _convert_single_moe_layer(spec, cfg, profiler=layer_profiler, samples=samples)
+                del samples
                 streamed_blocks.append(block)
                 setattr(layers[l_idx], spec.moe_attr_name, block)
                 del spec
@@ -1083,7 +1177,7 @@ def stream_convert_hf_checkpoint(
             all_vals: List[torch.Tensor] = []
             all_idx: List[torch.Tensor] = []
             all_mass: List[torch.Tensor] = []
-            total_nll = 0.0
+            all_nll: List[torch.Tensor] = []
             total_tokens = 0
             with torch.no_grad():
                 for b_i, (ids, h) in enumerate(zip(calibration_batches, calib_h)):
@@ -1095,12 +1189,13 @@ def stream_convert_hf_checkpoint(
                     h_norm = norm_mod(h) if norm_mod is not None else h
                     logits = lm_head(h_norm)
                     ids_dev = ids.to(logits.device)
-                    vals, idx, loss_t, shift_toks_t = topk_logits_and_ce(logits, ids_dev, mask, teacher_topk)
+                    vals, idx, loss_t, shift_toks_t = topk_logits_and_ce(
+                        logits, ids_dev, mask, teacher_topk, per_sequence=True,
+                    )
                     mass = topk_probability_mass(logits, vals)
                     mark_step_if_xla(target_dev)
-                    if loss_t is not None and shift_toks_t is not None:
-                        total_nll += float(loss_t.item())
-                        total_tokens += int(shift_toks_t.item())
+                    all_nll.append(loss_t.cpu())
+                    total_tokens += int(shift_toks_t.sum().item())
                     all_ids.append(ids.cpu())
                     all_masks.append(mask.cpu())
                     all_vals.append(vals.half().cpu())
@@ -1109,12 +1204,14 @@ def stream_convert_hf_checkpoint(
             if norm_mod is not None:
                 norm_mod.to("cpu")
             lm_head.to("cpu")
-            baseline_ppl = perplexity_from_nll(total_nll, total_tokens)
+            sequence_nll = torch.cat(all_nll)
+            baseline_ppl = perplexity_from_nll(sequence_nll.double().sum().item(), total_tokens)
             teacher_cache = TeacherDistillationCache(
                 input_ids=torch.cat(all_ids, dim=0),
                 topk_logits=torch.cat(all_vals, dim=0),
                 topk_indices=torch.cat(all_idx, dim=0),
                 topk_mass=torch.cat(all_mass, dim=0),
+                sequence_nll=sequence_nll,
                 baseline_ppl=baseline_ppl,
                 attention_mask=torch.cat(all_masks, dim=0),
             )

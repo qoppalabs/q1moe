@@ -83,11 +83,15 @@ def shifted_ce_sum(
     logits: torch.Tensor,
     input_ids: torch.Tensor,
     attention_mask: Optional[torch.Tensor] = None,
+    *,
+    per_sequence: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Summed next-token CE over unmasked positions, plus the scored-token count."""
+    """Summed next-token CE and scored-token count, optionally per sequence."""
     if attention_mask is None:
         attention_mask = torch.ones_like(input_ids, dtype=torch.long)
     if input_ids.shape[1] <= 1:
+        if per_sequence:
+            return logits.float().sum(dim=(1, 2)) * 0.0, attention_mask.new_zeros(input_ids.shape[0])
         return logits.float().sum() * 0.0, attention_mask.new_zeros(())
     # Score a target only if the position predicting it is also real (left padding: PAD -> first token).
     shift_mask = attention_mask[:, 1:].bool() & attention_mask[:, :-1].bool()
@@ -101,8 +105,10 @@ def shifted_ce_sum(
         shift_logits.reshape(-1, shift_logits.shape[-1]),
         shift_labels.reshape(-1),
         ignore_index=-100,
-        reduction="sum",
+        reduction="none" if per_sequence else "sum",
     )
+    if per_sequence:
+        return loss_sum.view_as(shift_labels).sum(dim=1), shift_mask.sum(dim=1)
     return loss_sum, shift_mask.sum()
 
 

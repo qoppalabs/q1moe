@@ -34,7 +34,8 @@ def check_checkpoint_path(path: str | Path | None, resume: bool) -> Path | None:
 
 def _cache_fingerprint(cache: TeacherDistillationCache) -> str:
     digest = hashlib.sha256(repr(cache.baseline_ppl).encode())
-    for tensor in (cache.input_ids, cache.attention_mask, cache.topk_logits, cache.topk_indices, cache.topk_mass):
+    for tensor in (cache.input_ids, cache.attention_mask, cache.topk_logits, cache.topk_indices,
+                   cache.topk_mass, cache.sequence_nll):
         if tensor is None:
             continue  # Preserve fingerprints for older caches.
         digest.update(repr((tuple(tensor.shape), tensor.dtype)).encode())

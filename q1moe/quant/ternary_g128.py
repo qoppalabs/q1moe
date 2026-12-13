@@ -424,6 +424,47 @@ class TernaryG128Linear(nn.Module):
             w = w[:, : self.in_features]
         return w
 
+    @torch.no_grad()
+    def fit_scales_(self, inputs: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Fit fixed trits to teacher outputs with bounded least-squares updates per output row."""
+        x = inputs.float()
+        if self.hadamard_rotation:
+            x = apply_orthogonal_rotation(x, self.signs, self.block_size)
+        x = F.pad(x, (0, self.padded_in_features - self.in_features))
+        # Each block contributes one independent term to the original linear projection.
+        groups = self.padded_in_features // self.group_size
+        x = x.view(len(x), groups, self.group_size).transpose(0, 1)
+        w = _unpack_trits_as(self.packed_trits, torch.float32) * self.scales
+        w = w.view(self.out_features, groups, self.group_size).permute(1, 2, 0)
+        parts = torch.bmm(x, w)  # [groups, tokens, outputs]
+        pred = parts.sum(0)
+        if self.bias is not None:
+            pred += self.bias
+        error = target.float() - pred
+
+        # Line search along the energy-preconditioned residual. Select the number of
+        # updates per output on the last quarter of the expert's training tokens.
+        fit = len(inputs) * 3 // 4
+        z = parts[:, :fit]
+        energy = z.square().sum(1)
+        denom = (energy + energy.mean(0) * 0.1).clamp_min(1e-12)
+        delta = best = torch.zeros_like(energy)
+        best_error = error[fit:].square().sum(0)
+        for _ in range(4):
+            direction = (z * error[:fit]).sum(1) / denom
+            direction = (delta + direction).clamp_(-0.5, 0.5) - delta
+            change = (parts * direction[:, None, :]).sum(0)
+            step = (change[:fit] * error[:fit]).sum(0) / change[:fit].square().sum(0).clamp_min(1e-12)
+            step.clamp_(0, 1)
+            delta = delta + direction * step
+            error = error - change * step
+            score = error[fit:].square().sum(0)
+            improve = score < best_error
+            best = torch.where(improve, delta, best)
+            best_error = torch.where(improve, score, best_error)
+        self.scales.view(self.out_features, groups).mul_(1.0 + best.T)
+        return pred + (parts * best[:, None, :]).sum(0)
+
     def _latent_groups(self, w_rot: torch.Tensor) -> torch.Tensor:
         pad = self.padded_in_features - self.in_features
         w_pad = F.pad(w_rot, (0, pad)) if pad > 0 else w_rot
