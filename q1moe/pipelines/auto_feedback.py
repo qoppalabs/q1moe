@@ -223,6 +223,8 @@ class AutoFeedbackPipeline:
         return num_layers >= 6 and (idx < 2 or idx >= num_layers - 2)
 
     def _init_per_layer_targets(self, num_layers: int) -> List[float]:
+        if not self.cfg.moe_pp.total_zero_experts:
+            return [0.0] * num_layers
         base = float(self.cfg.tc_moe.target_skip_ratio)
         return [
             max(0.05, 0.5 * base) if self._is_boundary_layer(idx, num_layers) else base
@@ -254,7 +256,10 @@ class AutoFeedbackPipeline:
 
         t0 = time.perf_counter()
         with torch.no_grad():
-            for ids, mask, t_vals, t_idx in cache.iter_masked_batches(self.cfg.retro_train.batch_size, shuffle=False):
+            batch_size = self.cfg.retro_train.batch_size
+            for start in range(0, cache.num_sequences, batch_size):
+                indices = slice(start, start + batch_size)
+                ids, mask, t_vals, t_idx = cache.masked_batch(indices)
                 ids_dev = ids.to(device)
                 mask_dev = mask.to(device)
                 out = self.model(input_ids=ids_dev, attention_mask=mask_dev, use_cache=False)
@@ -272,6 +277,7 @@ class AutoFeedbackPipeline:
                     t_idx.to(device),
                     temperature=1.0,
                     attention_mask=mask_dev,
+                    teacher_topk_mass=cache.topk_mass[indices] if cache.topk_mass is not None else None,
                 )
                 mark_step_if_xla(device)
 
@@ -381,6 +387,9 @@ class AutoFeedbackPipeline:
         gen_ok, best_gen_ok = ev.gen_sla_passed, best.gen_sla_passed
         if gen_ok is not None and best_gen_ok is not None and gen_ok != best_gen_ok:
             return gen_ok
+        if gen_ok is False and best_gen_ok is False:
+            # A smaller sparse KL can coincide with worse next-token prediction and longer loops.
+            return (ev.val_ppl, ev.mean_kl_div) < (best.val_ppl, best.mean_kl_div)
         # Neither meets the full SLA (often only the skip floor): a cycle within the accuracy limits beats one
         # outside them, else lower KL. Plain lowest-KL once picked PPL +48% over +14% on Qwen1.5-MoE.
         ev_ok, best_ok = self._accuracy_ok(ev), self._accuracy_ok(best)
@@ -426,6 +435,7 @@ class AutoFeedbackPipeline:
 
         af_cfg = self.cfg.auto_feedback
         trainer = RetroTrainer(self.model, self.cfg)
+        can_skip = self.cfg.moe_pp.total_zero_experts > 0
 
         for c_idx in range(len(cycles), max(af_cfg.max_cycles, 0) + 1):
             if finished:
@@ -440,14 +450,19 @@ class AutoFeedbackPipeline:
                     or prev.gen_sla_passed is False  # looping or regressed generation: pull back toward the teacher
                 )
                 speed_headroom = (
-                    prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
+                    can_skip and prev.ppl_delta_pct <= 0.7 * af_cfg.max_ppl_delta_pct
                     and prev.mean_zero_ratio < af_cfg.max_skip_ratio
                 )
 
                 if prev.mean_entropy_ratio < af_cfg.min_entropy_ratio:
                     self.cfg.tc_moe.aux_loss_alpha = min(0.25, self.cfg.tc_moe.aux_loss_alpha * 1.5)
 
-                if accuracy_violated:
+                lr_scale = 1.0
+                if not can_skip:
+                    # Each train() starts a new cosine schedule. Reduce its peak after the first pass.
+                    lr_scale = 0.5 ** (c_idx - 1)
+                    action = f"distill_no_skip_lr_x{lr_scale:g}"
+                elif accuracy_violated:
                     per_layer_targets = [max(0.05, t - af_cfg.skip_step_down) for t in per_layer_targets]
                     self.cfg.retro_train.kd_weight = min(2.0, self.cfg.retro_train.kd_weight * 1.25)
                     for b in blocks:
@@ -465,7 +480,10 @@ class AutoFeedbackPipeline:
                 else:
                     action = "pareto_polish_retro_train"
 
-                trainer.train(cache, steps=steps_per_cycle, per_layer_target_skip=per_layer_targets, verbose=verbose)
+                trainer.train(
+                    cache, steps=steps_per_cycle, per_layer_target_skip=per_layer_targets,
+                    verbose=verbose, lr_scale=lr_scale,
+                )
             ev = self.evaluate(
                 cache,
                 cycle=c_idx,
@@ -477,7 +495,7 @@ class AutoFeedbackPipeline:
             if verbose:
                 print(
                     f"[q1moe] [Auto-Feedback Cycle {ev.cycle}] action={ev.action_taken} | "
-                    f"PPL={ev.val_ppl:.3f} ({ev.ppl_delta_pct:+.2f}%) | KL={ev.mean_kl_div:.4f} | "
+                    f"calibration PPL={ev.val_ppl:.3f} ({ev.ppl_delta_pct:+.2f}%) | KL={ev.mean_kl_div:.4f} | "
                     f"skip={ev.mean_zero_ratio * 100:.1f}% (k_eff={ev.effective_active_experts:.2f})"
                     + (
                         f" | held-out gen [{'ok' if ev.gen_sla_passed else 'FAIL'}]: "
@@ -497,7 +515,7 @@ class AutoFeedbackPipeline:
 
             finished = (
                 c_idx > 0 and ev.sla_passed
-                and ev.mean_zero_ratio >= self.cfg.tc_moe.target_skip_ratio and not speed_headroom
+                and (not can_skip or ev.mean_zero_ratio >= self.cfg.tc_moe.target_skip_ratio) and not speed_headroom
             )
             if checkpoint is not None:
                 # Continue with the last cycle's weights, not the best-cycle weights returned to callers.

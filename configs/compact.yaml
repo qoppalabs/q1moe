@@ -10,4 +10,5 @@ moe_pp:
   gating_residuals: false
 tc_moe: {enabled: false, target_skip_ratio: 0.0}
 mc_moe: {enabled: false}
+retro_train: {batch_size: 2, seq_len: 128, kd_temperature: 1.0, ce_weight: 0.25}
 auto_feedback: {min_skip_ratio: 0.0}

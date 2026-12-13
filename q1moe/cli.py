@@ -326,6 +326,21 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
                 flush=True,
             )
         model, loaded_cfg = load_converted_q1moe_checkpoint(init_dir, device="cpu")
+        if args.config:
+            # Reuse the converted weights and teacher logits, but honor new training settings.
+            if (
+                cfg.base_model_id != loaded_cfg.base_model_id
+                or cfg.ternary != loaded_cfg.ternary
+                or cfg.moe_pp != loaded_cfg.moe_pp
+                or cfg.tc_moe != loaded_cfg.tc_moe
+                or cfg.mc_moe.enabled != loaded_cfg.mc_moe.enabled
+                or cfg.mc_moe.target_avg_bits != loaded_cfg.mc_moe.target_avg_bits
+                or cfg.mc_moe.odp_threshold != loaded_cfg.mc_moe.odp_threshold
+                or cfg.retro_train.seq_len != loaded_cfg.retro_train.seq_len
+            ):
+                raise ValueError("Conversion settings changed. Use a new --out directory or --force-reconvert.")
+            loaded_cfg.retro_train = cfg.retro_train
+            loaded_cfg.auto_feedback = cfg.auto_feedback
         cfg = loaded_cfg
         cfg.retro_train.gradient_checkpointing = not xla_mode
         cfg.retro_train.steps_per_cycle = args.steps_per_cycle
@@ -353,6 +368,13 @@ def _cmd_run_all(args: argparse.Namespace) -> int:
         cache.save(cache_path)
 
     print("[q1moe] Stage 2/3: Running Auto-Feedback + Retro-Training...", flush=True)
+    rt = cfg.retro_train
+    print(
+        f"[q1moe] {cache.num_sequences} calibration chats | CE weight={rt.ce_weight:g} | "
+        f"KD weight={rt.kd_weight:g}, T={rt.kd_temperature:g} | "
+        f"KD includes vocabulary tail={cache.topk_mass is not None and rt.kd_temperature == 1.0}",
+        flush=True,
+    )
     model = model.to(target_dev)
     cfg.auto_feedback.gen_eval_max_new_tokens = args.gen_eval_tokens
     af = AutoFeedbackPipeline(model, cfg, tokenizer=_gen_eval_tokenizer(args.model, args.gen_eval_tokens))

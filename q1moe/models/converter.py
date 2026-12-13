@@ -926,7 +926,7 @@ def stream_convert_hf_checkpoint(
     from accelerate import init_empty_weights
     from transformers import AutoConfig, AutoModelForCausalLM
     from q1moe.losses.moe_losses import perplexity_from_nll
-    from q1moe.pipelines.teacher_cache import TeacherDistillationCache, topk_logits_and_ce
+    from q1moe.pipelines.teacher_cache import TeacherDistillationCache, topk_logits_and_ce, topk_probability_mass
 
     if cfg.mc_moe.enabled and cfg.mc_moe.target_avg_bits != 1.75:
         warnings.warn(
@@ -1082,6 +1082,7 @@ def stream_convert_hf_checkpoint(
             all_masks: List[torch.Tensor] = []
             all_vals: List[torch.Tensor] = []
             all_idx: List[torch.Tensor] = []
+            all_mass: List[torch.Tensor] = []
             total_nll = 0.0
             total_tokens = 0
             with torch.no_grad():
@@ -1095,6 +1096,7 @@ def stream_convert_hf_checkpoint(
                     logits = lm_head(h_norm)
                     ids_dev = ids.to(logits.device)
                     vals, idx, loss_t, shift_toks_t = topk_logits_and_ce(logits, ids_dev, mask, teacher_topk)
+                    mass = topk_probability_mass(logits, vals)
                     mark_step_if_xla(target_dev)
                     if loss_t is not None and shift_toks_t is not None:
                         total_nll += float(loss_t.item())
@@ -1103,6 +1105,7 @@ def stream_convert_hf_checkpoint(
                     all_masks.append(mask.cpu())
                     all_vals.append(vals.half().cpu())
                     all_idx.append(idx.int().cpu())
+                    all_mass.append(mass.cpu())
             if norm_mod is not None:
                 norm_mod.to("cpu")
             lm_head.to("cpu")
@@ -1111,6 +1114,7 @@ def stream_convert_hf_checkpoint(
                 input_ids=torch.cat(all_ids, dim=0),
                 topk_logits=torch.cat(all_vals, dim=0),
                 topk_indices=torch.cat(all_idx, dim=0),
+                topk_mass=torch.cat(all_mass, dim=0),
                 baseline_ppl=baseline_ppl,
                 attention_mask=torch.cat(all_masks, dim=0),
             )

@@ -118,6 +118,7 @@ class RetroTrainer:
         checkpoint_path: str | Path | None = None,
         checkpoint_every: int = 50,
         resume: bool = False,
+        lr_scale: float = 1.0,
     ) -> RetroTrainMetrics:
         """Train through `steps` total updates, or resume using the saved training settings."""
         path = check_checkpoint_path(checkpoint_path, resume)
@@ -148,6 +149,8 @@ class RetroTrainer:
         if not param_groups:
             raise RuntimeError("No trainable parameters found in RetroTrainer.")
 
+        for group in param_groups:
+            group["lr"] *= lr_scale
         optimizer = torch.optim.AdamW(param_groups, weight_decay=rt_cfg.weight_decay)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(total_steps, 1))
         blocks = self._collect_moe_blocks()
@@ -205,6 +208,7 @@ class RetroTrainer:
                 t_idx,
                 temperature=rt_cfg.kd_temperature,
                 attention_mask=mask,
+                teacher_topk_mass=cache.topk_mass[indices] if cache.topk_mass is not None else None,
             )
 
             router_outputs = tracker.router_outputs if tracker is not None else [

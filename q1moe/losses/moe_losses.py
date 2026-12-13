@@ -117,15 +117,22 @@ def compute_sparse_kd_loss(
     teacher_topk_indices: torch.Tensor,
     temperature: float = 2.0,
     attention_mask: Optional[torch.Tensor] = None,
+    teacher_topk_mass: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Memory-efficient KL divergence computed over cached top-M teacher logits."""
+    """At T=1, include the remaining vocabulary as one event when its mass is cached."""
     t = float(temperature)
     t_probs = F.softmax(teacher_topk_logits.detach().float() / t, dim=-1)
+    idx = teacher_topk_indices.long()
+    if t == 1.0 and teacher_topk_mass is not None and idx.shape[-1] < student_logits.shape[-1]:
+        # Renormalizing the teacher's top-M alone trains the student to suppress every omitted token.
+        mass = teacher_topk_mass.to(t_probs).unsqueeze(-1)
+        t_probs = torch.cat((t_probs * mass, 1.0 - mass), dim=-1)
+        logits = student_logits.float()
+        tail = logits.scatter(-1, idx, -torch.inf).logsumexp(dim=-1, keepdim=True)
+        s_log_probs = F.log_softmax(torch.cat((logits.gather(-1, idx), tail), dim=-1), dim=-1)
+    else:
+        s_log_probs = F.log_softmax(student_logits.float() / t, dim=-1).gather(-1, idx)
     t_log_probs = torch.log(t_probs.clamp_min(1e-12))
-
-    s_log_probs_full = F.log_softmax(student_logits.float() / t, dim=-1)
-    s_log_probs = torch.gather(s_log_probs_full, dim=-1, index=teacher_topk_indices.long())
-
     kl_per_token = (t_probs * (t_log_probs - s_log_probs)).sum(dim=-1)
     if attention_mask is not None:
         m = attention_mask.to(device=kl_per_token.device, dtype=kl_per_token.dtype)

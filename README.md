@@ -82,7 +82,14 @@ of the gate, up and down weight norms. It quantizes routed and shared experts to
 embeddings, attention and the output head as Q4_0. The CUDA path expands Q4_0 to FP16 on load.
 The native GGUF reached 2.56 GiB on Qwen1.5-MoE-A2.7B-Chat. **The untrained conversion produced repetitive,
 incorrect answers.** Use it for experiments, retrain with `run-all`, and check quality before deployment.
-Use a separate output directory so a previous conversion is never reused for a different preset.
+The compact preset mixes next-token cross-entropy (weight 0.25) with distillation (weight 1, temperature 1).
+New teacher caches record the probability mass of the top 128 tokens so the loss can treat all other tokens
+as one group. Older caches still work with the original top-128 approximation. With no zero experts,
+the peak learning rate halves on each subsequent cycle and the skip target stays zero.
+
+Use a separate output directory for each conversion. When reusing `init` and `teacher_cache.pt`,
+`run-all --config` applies the training and Auto-Feedback settings again. Calibration PPL scores the
+training chats. The generation prompts are held out.
 
 ```bash
 q1moe run-all --config configs/compact.yaml --out checkpoints/compact-training \
@@ -172,7 +179,7 @@ tok/s per backend (warm-up excluded), split into time to first token (prefill) a
 held-out prompts every cycle (`--gen-eval-tokens`). By default, repeated 4-grams above 10%, repeated spans over
 16 tokens, or excessive repetition or EOS regressions relative to the first clean cycle fail the generation checks.
 Auto-Feedback prefers cycles that pass these checks even if all cycles miss the PPL or KL targets. If every
-cycle fails generation, it warns and keeps the lowest-KL cycle.
+cycle fails generation, it warns and keeps the lowest calibration PPL, breaking ties by KL.
 
 ## Quickstart (GPU / TPU / NixOS)
 
